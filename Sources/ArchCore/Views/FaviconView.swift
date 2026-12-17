@@ -2,228 +2,298 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+@preconcurrency import WebKit
 
-/// Processes favicons to match Arc's crisp appearance on dark & light Space themes:
-/// 1. Strips unwanted solid white square backgrounds (such as Google Favicon API's opaque mattes).
-/// 2. Converts monochrome dark-on-white icons (e.g. GitHub) into clean antialiased white glyphs on dark backgrounds.
-/// 3. Lifts dark transparent monochrome glyphs (e.g. X, Vercel, OpenAI) to white on dark backgrounds so they never disappear.
-/// 4. Preserves colorful brand icons (e.g. YouTube, Google, Gmail) while cleanly removing outer white square borders via edge flood-fill.
-public enum FaviconImageProcessor {
-    public static func adapt(_ image: NSImage, isDarkBackground: Bool) -> NSImage {
-        let targetDim = 64
-        guard let rgba = renderToRGBA(image: image, width: targetDim, height: targetDim) else {
-            return image
+/// Renders SVG favicon data cleanly at Retina resolution (128x128) using a shared offscreen WKWebView
+/// so internal `@media (prefers-color-scheme: dark)` queries and vector paths render with zero jaggies.
+@MainActor
+private final class OffscreenSVGRenderer: NSObject, WKNavigationDelegate {
+    static let shared = OffscreenSVGRenderer()
+
+    private let webView: WKWebView
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isBusy = false
+    private var waitQueue: [CheckedContinuation<Void, Never>] = []
+
+    private override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 64, height: 64), configuration: config)
+        wv.setValue(false, forKey: "drawsBackground")
+        self.webView = wv
+        super.init()
+        self.webView.navigationDelegate = self
+    }
+
+    private func acquireLock() async {
+        if !isBusy {
+            isBusy = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            waitQueue.append(cont)
+        }
+    }
+
+    private func releaseLock() {
+        if !waitQueue.isEmpty {
+            let next = waitQueue.removeFirst()
+            next.resume()
+        } else {
+            isBusy = false
+        }
+    }
+
+    func render(svgData: Data, isDarkBackground: Bool) async -> NSImage? {
+        guard let svgString = String(data: svgData, encoding: .utf8),
+              svgString.lowercased().contains("<svg") else {
+            return nil
         }
 
-        var pixels = rgba
-        let total = targetDim * targetDim
+        await acquireLock()
+        defer { releaseLock() }
 
-        // Check corner pixels to detect an opaque white square background matte
-        let cornerCoords = [
-            (0, 0), (1, 1),
-            (targetDim - 1, 0), (targetDim - 2, 1),
-            (0, targetDim - 1), (1, targetDim - 2),
-            (targetDim - 1, targetDim - 1), (targetDim - 2, targetDim - 2)
-        ]
+        webView.appearance = NSAppearance(named: isDarkBackground ? .darkAqua : .aqua)
 
-        var whiteOpaqueCorners = 0
-        var transparentCorners = 0
-        for (x, y) in cornerCoords {
-            let idx = (y * targetDim + x) * 4
-            let r = Int(pixels[idx])
-            let g = Int(pixels[idx + 1])
-            let b = Int(pixels[idx + 2])
-            let a = Int(pixels[idx + 3])
-            if a < 30 {
-                transparentCorners += 1
-            } else if a > 235 && r > 235 && g > 235 && b > 235 {
-                whiteOpaqueCorners += 1
+        let html = """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <style>
+            html, body {
+                margin: 0;
+                padding: 0;
+                width: 64px;
+                height: 64px;
+                background: transparent !important;
+                overflow: hidden;
+                display: flex;
+                align-items: center;
+                justify-content: center;
             }
+            svg {
+                width: 56px;
+                height: 56px;
+                max-width: 56px;
+                max-height: 56px;
+                display: block;
+            }
+        </style>
+        </head>
+        <body>\(svgString)</body>
+        </html>
+        """
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            self.continuation = cont
+            self.webView.loadHTMLString(html, baseURL: nil)
         }
 
-        let hasWhiteMatte = whiteOpaqueCorners >= 6
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = CGRect(x: 0, y: 0, width: 64, height: 64)
+        snapConfig.snapshotWidth = 128
 
-        // Compute saturation and luminance statistics over non-background pixels
+        return try? await webView.takeSnapshot(configuration: snapConfig)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+/// Inspects genuine transparent favicons and adapts ONLY dark monochrome transparent glyphs
+/// (e.g. GitHub's `#24292E` SVG before JS swaps it, X, OpenAI, Vercel) to crisp white on dark themes
+/// by preserving the exact antialiased alpha channel — zero jagged cutout artifacts.
+public enum FaviconImageProcessor {
+    public struct ImageProfile: Sendable {
+        public let hasTransparentEdges: Bool
+        public let isMonochrome: Bool
+        public let averageLuminance: Double
+    }
+
+    public static func analyze(_ image: NSImage) -> ImageProfile? {
+        let dim = 64
+        guard let rgba = renderToRGBA(image: image, width: dim, height: dim) else { return nil }
+
+        let cornerCoords = [(0, 0), (dim - 1, 0), (0, dim - 1), (dim - 1, dim - 1)]
+        let transparentCorners = cornerCoords.reduce(0) { count, pt in
+            let a = rgba[(pt.1 * dim + pt.0) * 4 + 3]
+            return count + (a < 25 ? 1 : 0)
+        }
+
         var satSum: Double = 0
         var lumSum: Double = 0
-        var sampleCount: Double = 0
+        var weightSum: Double = 0
 
-        for i in 0..<total {
+        for i in 0..<(dim * dim) {
             let idx = i * 4
-            let r = Double(pixels[idx])
-            let g = Double(pixels[idx + 1])
-            let b = Double(pixels[idx + 2])
-            let a = Double(pixels[idx + 3])
-            if a < 40 { continue }
-
+            let a = Double(rgba[idx + 3]) / 255.0
+            if a < 0.15 { continue }
+            let r = Double(rgba[idx])
+            let g = Double(rgba[idx + 1])
+            let b = Double(rgba[idx + 2])
             let maxC = max(r, max(g, b))
             let minC = min(r, min(g, b))
-            if hasWhiteMatte && minC > 235 { continue }
-
-            let sat = maxC > 0 ? (maxC - minC) / maxC : 0
+            // Use absolute chroma (max-min)/255 rather than HSV saturation so dark slates like GitHub #24292E are recognized as monochrome
+            let chroma = (maxC - minC) / 255.0
             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            satSum += sat
-            lumSum += lum
-            sampleCount += 1
+            satSum += chroma * a
+            lumSum += lum * a
+            weightSum += a
         }
 
-        let avgSat = sampleCount > 0 ? satSum / sampleCount : 0
-        let avgLum = sampleCount > 0 ? lumSum / sampleCount : 128
-        let isMonochrome = avgSat < 0.14
+        let avgChroma = weightSum > 0 ? satSum / weightSum : 0
+        let avgLum = weightSum > 0 ? lumSum / weightSum : 128
 
-        if hasWhiteMatte && isMonochrome {
-            // Case 1: Monochrome icon on opaque white square (e.g. GitHub PNG from S2 API)
-            // Turn white background into pure transparency and render glyph cleanly for current theme
-            let glyphR: UInt8 = isDarkBackground ? 248 : 28
-            let glyphG: UInt8 = isDarkBackground ? 248 : 28
-            let glyphB: UInt8 = isDarkBackground ? 252 : 32
+        return ImageProfile(
+            hasTransparentEdges: transparentCorners >= 3,
+            isMonochrome: avgChroma < 0.12,
+            averageLuminance: avgLum
+        )
+    }
 
-            for i in 0..<total {
-                let idx = i * 4
-                let r = Double(pixels[idx])
-                let g = Double(pixels[idx + 1])
-                let b = Double(pixels[idx + 2])
-                let a = Double(pixels[idx + 3]) / 255.0
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                let darkness = max(0.0, min(1.0, (246.0 - lum) / 210.0))
-                let outAlpha = UInt8(max(0, min(255, Int((darkness * a * 255.0).rounded()))))
-                pixels[idx] = glyphR
-                pixels[idx + 1] = glyphG
-                pixels[idx + 2] = glyphB
-                pixels[idx + 3] = outAlpha
+    /// Cleanly tints a transparent dark monochrome icon to crisp white on dark backgrounds
+    /// (or dark ink on light backgrounds) using its original antialiased alpha channel.
+    public static func adapt(_ image: NSImage, isDarkBackground: Bool) -> NSImage {
+        guard let profile = analyze(image) else { return image }
+
+        // Only tint when the icon is already natively transparent AND monochrome AND low-contrast against theme
+        if profile.hasTransparentEdges && profile.isMonochrome {
+            if isDarkBackground && profile.averageLuminance < 95 {
+                return tintPreservingAlpha(image, color: NSColor(srgbRed: 0.96, green: 0.96, blue: 0.98, alpha: 1.0)) ?? image
             }
-            return makeNSImage(fromRGBA: pixels, width: targetDim, height: targetDim) ?? image
-        }
-
-        if hasWhiteMatte && !isMonochrome {
-            // Case 2: Colorful icon with opaque white square border (e.g. YouTube/Google with white matte)
-            // Flood-fill ONLY the outer connected white pixels so interior white details stay intact!
-            stripOuterWhiteBackground(pixels: &pixels, width: targetDim, height: targetDim)
-            return makeNSImage(fromRGBA: pixels, width: targetDim, height: targetDim) ?? image
-        }
-
-        if transparentCorners >= 4 && isMonochrome && isDarkBackground && avgLum < 95 {
-            // Case 3: Already transparent monochrome dark glyph (e.g. X, GitHub SVG, Vercel, OpenAI)
-            // Lift dark glyph to crisp white on dark Space backgrounds
-            for i in 0..<total {
-                let idx = i * 4
-                let a = pixels[idx + 3]
-                if a > 0 {
-                    pixels[idx] = 246
-                    pixels[idx + 1] = 246
-                    pixels[idx + 2] = 250
-                }
+            if !isDarkBackground && profile.averageLuminance > 185 {
+                return tintPreservingAlpha(image, color: NSColor(srgbRed: 0.12, green: 0.12, blue: 0.15, alpha: 1.0)) ?? image
             }
-            return makeNSImage(fromRGBA: pixels, width: targetDim, height: targetDim) ?? image
         }
-
         return image
     }
 
-    private static func stripOuterWhiteBackground(pixels: inout [UInt8], width: Int, height: Int) {
-        let total = width * height
-        var visited = [Bool](repeating: false, count: total)
-        var queue = [Int]()
-        queue.reserveCapacity(total / 2)
+    /// Extracts `<link rel="...icon...">` candidates from HTML `<head>`, prioritizing
+    /// dark-theme media matches and SVG/high-res PNGs over legacy ICOs.
+    public static func extractIconURLs(fromHTML html: String, baseURL: URL, isDarkBackground: Bool) -> [URL] {
+        let headEnd = html.range(of: "</head>", options: .caseInsensitive)?.upperBound ?? html.endIndex
+        let head = String(html[..<headEnd])
 
-        func isNearWhite(_ pIdx: Int) -> Bool {
-            let idx = pIdx * 4
-            let r = Int(pixels[idx])
-            let g = Int(pixels[idx + 1])
-            let b = Int(pixels[idx + 2])
-            let a = Int(pixels[idx + 3])
-            if a < 20 { return true }
-            return r > 236 && g > 236 && b > 236 && abs(r - g) < 12 && abs(g - b) < 12
+        let linkPattern = #"<link\b[^>]*>"#
+        guard let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive]) else {
+            return []
         }
 
-        // Seed queue with border pixels that are near-white
-        for x in 0..<width {
-            let top = x
-            let bottom = (height - 1) * width + x
-            if !visited[top] && isNearWhite(top) {
-                visited[top] = true
-                queue.append(top)
-            }
-            if !visited[bottom] && isNearWhite(bottom) {
-                visited[bottom] = true
-                queue.append(bottom)
-            }
-        }
-        for y in 0..<height {
-            let left = y * width
-            let right = y * width + (width - 1)
-            if !visited[left] && isNearWhite(left) {
-                visited[left] = true
-                queue.append(left)
-            }
-            if !visited[right] && isNearWhite(right) {
-                visited[right] = true
-                queue.append(right)
-            }
+        struct Candidate {
+            let url: URL
+            let score: Int
         }
 
-        var head = 0
-        while head < queue.count {
-            let current = queue[head]
-            head += 1
+        var candidates: [Candidate] = []
+        let nsHead = head as NSString
+        let matches = linkRegex.matches(in: head, range: NSRange(location: 0, length: nsHead.length))
 
-            let idx = current * 4
-            pixels[idx + 3] = 0
+        for match in matches {
+            let tag = nsHead.substring(with: match.range)
+            guard let rel = attributeValue(in: tag, name: "rel")?.lowercased(),
+                  rel.contains("icon"),
+                  !rel.contains("mask-icon"),
+                  !rel.contains("apple-touch-icon"),
+                  let href = attributeValue(in: tag, name: "href"),
+                  !href.isEmpty,
+                  let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL else {
+                continue
+            }
 
-            let x = current % width
-            let y = current / width
+            let type = attributeValue(in: tag, name: "type")?.lowercased() ?? ""
+            let media = attributeValue(in: tag, name: "media")?.lowercased() ?? ""
+            let lowerHref = resolved.absoluteString.lowercased()
 
-            if x > 0 {
-                let n = current - 1
-                if !visited[n] && isNearWhite(n) {
-                    visited[n] = true
-                    queue.append(n)
-                }
+            var score = 10
+            if type.contains("svg") || lowerHref.hasSuffix(".svg") {
+                score += 40
+            } else if type.contains("png") || lowerHref.hasSuffix(".png") {
+                score += 25
+            } else if lowerHref.hasSuffix(".ico") {
+                score += 10
             }
-            if x + 1 < width {
-                let n = current + 1
-                if !visited[n] && isNearWhite(n) {
-                    visited[n] = true
-                    queue.append(n)
-                }
+
+            if media.contains("prefers-color-scheme: dark") || media.contains("prefers-color-scheme:dark") {
+                score += isDarkBackground ? 60 : -50
+            } else if media.contains("prefers-color-scheme: light") || media.contains("prefers-color-scheme:light") {
+                score += isDarkBackground ? -30 : 60
             }
-            if y > 0 {
-                let n = current - width
-                if !visited[n] && isNearWhite(n) {
-                    visited[n] = true
-                    queue.append(n)
-                }
+
+            if lowerHref.contains("dark") {
+                score += isDarkBackground ? 20 : -20
             }
-            if y + 1 < height {
-                let n = current + width
-                if !visited[n] && isNearWhite(n) {
-                    visited[n] = true
-                    queue.append(n)
-                }
-            }
+
+            candidates.append(Candidate(url: resolved, score: score))
         }
 
-        // Soften 1px bright fringe touching newly cleared pixels
-        for y in 1..<(height - 1) {
-            for x in 1..<(width - 1) {
-                let p = y * width + x
-                if visited[p] { continue }
-                let touchesCleared = visited[p - 1] || visited[p + 1] || visited[p - width] || visited[p + width]
-                if touchesCleared {
-                    let idx = p * 4
-                    let r = Double(pixels[idx])
-                    let g = Double(pixels[idx + 1])
-                    let b = Double(pixels[idx + 2])
-                    let minC = min(r, min(g, b))
-                    let maxC = max(r, max(g, b))
-                    // If the edge pixel is very pale gray/white fringe, fade its alpha smoothly
-                    if minC > 205 && (maxC - minC) < 22 {
-                        let factor = max(0.0, (245.0 - minC) / 40.0)
-                        pixels[idx + 3] = UInt8(max(0, min(255, Int(Double(pixels[idx + 3]) * factor))))
-                    }
-                }
+        // Preserve order by descending priority, deduplicated
+        let sorted = candidates.sorted { $0.score > $1.score }
+        var seen = Set<URL>()
+        return sorted.compactMap { item in
+            seen.insert(item.url).inserted ? item.url : nil
+        }
+    }
+
+    private static func attributeValue(in tag: String, name: String) -> String? {
+        let pattern = #"(?:^|\s)"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsTag = tag as NSString
+        guard let match = regex.firstMatch(in: tag, range: NSRange(location: 0, length: nsTag.length)) else {
+            return nil
+        }
+        for group in 1...3 {
+            let range = match.range(at: group)
+            if range.location != NSNotFound {
+                return nsTag.substring(with: range)
             }
         }
+        return nil
+    }
+
+    private static func tintPreservingAlpha(_ image: NSImage, color: NSColor) -> NSImage? {
+        let dim = 64
+        var rect = CGRect(x: 0, y: 0, width: dim, height: dim)
+        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        let fullRect = CGRect(x: 0, y: 0, width: dim, height: dim)
+        ctx.interpolationQuality = .high
+        ctx.clear(fullRect)
+        ctx.clip(to: fullRect, mask: cgImage)
+        ctx.setFillColor(color.cgColor)
+        ctx.fill(fullRect)
+
+        guard let outCG = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: outCG, size: NSSize(width: dim, height: dim))
     }
 
     private static func renderToRGBA(image: NSImage, width: Int, height: Int) -> [UInt8]? {
@@ -231,7 +301,6 @@ public enum FaviconImageProcessor {
         guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
             return nil
         }
-
         var buffer = [UInt8](repeating: 0, count: width * height * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -245,12 +314,10 @@ public enum FaviconImageProcessor {
         ) else {
             return nil
         }
-
         ctx.interpolationQuality = .high
         ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // Unpremultiply so color channels are accurate for luminance/saturation checks
         for i in 0..<(width * height) {
             let idx = i * 4
             let a = Int(buffer[idx + 3])
@@ -261,39 +328,6 @@ public enum FaviconImageProcessor {
             }
         }
         return buffer
-    }
-
-    private static func makeNSImage(fromRGBA rgba: [UInt8], width: Int, height: Int) -> NSImage? {
-        // Premultiply alpha for CGImage
-        var premul = rgba
-        for i in 0..<(width * height) {
-            let idx = i * 4
-            let a = Int(premul[idx + 3])
-            if a < 255 {
-                premul[idx] = UInt8((Int(premul[idx]) * a) / 255)
-                premul[idx + 1] = UInt8((Int(premul[idx + 1]) * a) / 255)
-                premul[idx + 2] = UInt8((Int(premul[idx + 2]) * a) / 255)
-            }
-        }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let provider = CGDataProvider(data: Data(premul) as CFData),
-              let cgImage = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: width * 4,
-                space: colorSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: true,
-                intent: .defaultIntent
-              ) else {
-            return nil
-        }
-        return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
     }
 }
 
@@ -306,75 +340,144 @@ public final class FaviconCache {
         let isDark: Bool
     }
 
-    private var rawImages: [String: NSImage] = [:]
-    private var adaptedImages: [CacheKey: NSImage] = [:]
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var images: [CacheKey: NSImage] = [:]
+    /// Live `<link rel="icon">` URLs reported directly from loaded WKWebView pages (highest fidelity).
+    private var liveIconURLsByHost: [String: URL] = [:]
+    private var inFlight: [CacheKey: Task<NSImage?, Never>] = [:]
+    public private(set) var revision: Int = 0
 
     private init() {}
 
     public func cachedImage(forHost host: String, isDarkBackground: Bool) -> NSImage? {
-        let key = CacheKey(host: host.lowercased(), isDark: isDarkBackground)
-        if let adapted = adaptedImages[key] {
-            return adapted
-        }
-        if let raw = rawImages[host.lowercased()] {
-            let processed = FaviconImageProcessor.adapt(raw, isDarkBackground: isDarkBackground)
-            adaptedImages[key] = processed
-            return processed
-        }
-        return nil
+        images[CacheKey(host: host.lowercased(), isDark: isDarkBackground)]
+    }
+
+    /// Called by ManagedWebTab whenever the live webpage exposes or dynamically updates its `<link rel="icon">` (e.g. GitHub's `favicon-dark.svg`).
+    public func registerLiveIconURL(_ iconURL: URL, forHost rawHost: String) {
+        let host = rawHost.lowercased()
+        guard !host.isEmpty else { return }
+        if liveIconURLsByHost[host] == iconURL { return }
+        liveIconURLsByHost[host] = iconURL
+        // Invalidate previous cached image for this host so FaviconView refreshes with the live icon
+        images.removeValue(forKey: CacheKey(host: host, isDark: true))
+        images.removeValue(forKey: CacheKey(host: host, isDark: false))
+        revision += 1
+        NotificationCenter.default.post(name: .archFaviconDidUpdate, object: host)
     }
 
     public func loadImage(forHost rawHost: String, isDarkBackground: Bool) async -> NSImage? {
         let host = rawHost.lowercased()
-        if let cached = cachedImage(forHost: host, isDarkBackground: isDarkBackground) {
+        let key = CacheKey(host: host, isDark: isDarkBackground)
+        if let cached = images[key] {
             return cached
         }
-
         if host.isEmpty || host == "localhost" || host.hasPrefix("127.") || host.hasPrefix("0.") {
             return nil
         }
 
-        let raw: NSImage?
-        if let existingTask = inFlight[host] {
-            raw = await existingTask.value
-        } else {
-            let task = Task<NSImage?, Never> {
-                guard let encodedHost = host.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
-                    return nil
-                }
-                // Try high-res Google S2 first (crisp 128px PNG); fallback to DuckDuckGo IP3 ICO
-                let candidateURLs = [
-                    "https://www.google.com/s2/favicons?sz=128&domain=\(encodedHost)",
-                    "https://icons.duckduckgo.com/ip3/\(encodedHost).ico"
-                ]
-                for urlString in candidateURLs {
-                    guard let url = URL(string: urlString) else { continue }
-                    var request = URLRequest(url: url)
-                    request.timeoutInterval = 8
-                    if let (data, response) = try? await URLSession.shared.data(for: request),
-                       let http = response as? HTTPURLResponse,
-                       (200...299).contains(http.statusCode),
-                       let image = NSImage(data: data),
-                       image.size.width > 1 {
-                        return image
-                    }
-                }
-                return nil
-            }
-            inFlight[host] = task
-            raw = await task.value
-            inFlight[host] = nil
-            if let raw {
-                rawImages[host] = raw
-            }
+        if let existing = inFlight[key] {
+            return await existing.value
         }
 
-        guard let raw else { return nil }
-        let processed = FaviconImageProcessor.adapt(raw, isDarkBackground: isDarkBackground)
-        adaptedImages[CacheKey(host: host, isDark: isDarkBackground)] = processed
-        return processed
+        let liveURL = liveIconURLsByHost[host]
+
+        let task = Task<NSImage?, Never> { @MainActor in
+            // 1. Live DOM-reported `<link rel="icon">` URL (exact same source as Arc/Zen!)
+            if let liveURL, let img = await self.fetchAndRenderIcon(url: liveURL, isDarkBackground: isDarkBackground) {
+                return img
+            }
+
+            // 2. Fetch page HTML `<head>` directly and parse `<link rel="icon">` (SVG/PNG with dark media query)
+            if let pageURL = URL(string: "https://\(host)/") {
+                let htmlIcons = await self.discoverIconsFromPageHTML(pageURL: pageURL, isDarkBackground: isDarkBackground)
+                for candidateURL in htmlIcons.prefix(4) {
+                    if let img = await self.fetchAndRenderIcon(url: candidateURL, isDarkBackground: isDarkBackground) {
+                        return img
+                    }
+                }
+
+                // 3. Direct site `/favicon.ico`
+                if let directICO = URL(string: "https://\(host)/favicon.ico"),
+                   let img = await self.fetchAndRenderIcon(url: directICO, isDarkBackground: isDarkBackground) {
+                    return img
+                }
+            }
+
+            // 4. Last-resort external fallbacks (DuckDuckGo transparent ICO first, then Google S2)
+            if let encoded = host.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                let fallbacks = [
+                    "https://icons.duckduckgo.com/ip3/\(encoded).ico",
+                    "https://www.google.com/s2/favicons?sz=128&domain=\(encoded)"
+                ]
+                for str in fallbacks {
+                    if let url = URL(string: str),
+                       let img = await self.fetchAndRenderIcon(url: url, isDarkBackground: isDarkBackground) {
+                        return img
+                    }
+                }
+            }
+
+            return nil
+        }
+
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        if let result {
+            images[key] = result
+        }
+        return result
     }
+
+    private func discoverIconsFromPageHTML(pageURL: URL, isDarkBackground: Bool) async -> [URL] {
+        var request = URLRequest(url: pageURL)
+        request.timeoutInterval = 5
+        request.setValue(MediaCompatibility.safariCompatibleUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return []
+        }
+        // Only inspect first 64KB of HTML to keep parsing fast
+        let slice = data.prefix(65536)
+        let html = String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .isoLatin1) ?? ""
+        let finalBase = http.url ?? pageURL
+        return FaviconImageProcessor.extractIconURLs(fromHTML: html, baseURL: finalBase, isDarkBackground: isDarkBackground)
+    }
+
+    private func fetchAndRenderIcon(url: URL, isDarkBackground: Bool) async -> NSImage? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        request.setValue(MediaCompatibility.safariCompatibleUserAgent, forHTTPHeaderField: "User-Agent")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              !data.isEmpty else {
+            return nil
+        }
+
+        let mime = http.mimeType?.lowercased() ?? ""
+        let isSVG = mime.contains("svg")
+            || url.pathExtension.lowercased() == "svg"
+            || (String(data: data.prefix(256), encoding: .utf8)?.lowercased().contains("<svg") == true)
+
+        if isSVG {
+            if let rendered = await OffscreenSVGRenderer.shared.render(svgData: data, isDarkBackground: isDarkBackground) {
+                return FaviconImageProcessor.adapt(rendered, isDarkBackground: isDarkBackground)
+            }
+            return nil
+        }
+
+        guard let image = NSImage(data: data), image.size.width > 1, image.size.height > 1 else {
+            return nil
+        }
+        return FaviconImageProcessor.adapt(image, isDarkBackground: isDarkBackground)
+    }
+}
+
+public extension Notification.Name {
+    static let archFaviconDidUpdate = Notification.Name("dev.arch.faviconDidUpdate")
 }
 
 public struct FaviconView: View {
@@ -384,6 +487,7 @@ public struct FaviconView: View {
     public let isDarkBackground: Bool
 
     @State private var image: NSImage?
+    @State private var refreshNonce: Int = 0
 
     public init(host: String?, fallbackText: String, size: CGFloat = 15, isDarkBackground: Bool = true) {
         self.host = host
@@ -395,6 +499,7 @@ public struct FaviconView: View {
     private struct LoadKey: Hashable {
         let host: String?
         let isDark: Bool
+        let nonce: Int
     }
 
     public var body: some View {
@@ -412,7 +517,7 @@ public struct FaviconView: View {
                     .background(.primary.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.26))
             }
         }
-        .task(id: LoadKey(host: host, isDark: isDarkBackground)) {
+        .task(id: LoadKey(host: host, isDark: isDarkBackground, nonce: refreshNonce)) {
             guard let host, !host.isEmpty else {
                 image = nil
                 return
@@ -421,6 +526,13 @@ public struct FaviconView: View {
                 image = cached
             } else {
                 image = await FaviconCache.shared.loadImage(forHost: host, isDarkBackground: isDarkBackground)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .archFaviconDidUpdate)) { notification in
+            if let updatedHost = notification.object as? String,
+               let currentHost = host?.lowercased(),
+               updatedHost == currentHost {
+                refreshNonce += 1
             }
         }
     }

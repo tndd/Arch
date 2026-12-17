@@ -4,14 +4,14 @@ private enum CommandSuggestion: Identifiable {
     case openURL(input: String, displayURL: String)
     case searchWeb(query: String)
     case switchTab(space: Space, tab: BrowserTab)
-    case action(id: String, title: String, subtitle: String, icon: String, run: @MainActor () -> Void)
+    case action(id: String, title: String, icon: String, run: @MainActor () -> Void)
 
     var id: String {
         switch self {
         case .openURL(let input, _): return "url:\(input)"
         case .searchWeb(let query): return "search:\(query)"
         case .switchTab(_, let tab): return "tab:\(tab.id.uuidString)"
-        case .action(let id, _, _, _, _): return "action:\(id)"
+        case .action(let id, _, _, _): return "action:\(id)"
         }
     }
 }
@@ -21,6 +21,9 @@ public struct CommandBarView: View {
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @FocusState private var isInputFocused: Bool
+
+    private static let maxVisibleSuggestions = 5
+    private static let arcSelectionBlue = Color(.sRGB, red: 0.30, green: 0.34, blue: 0.96, opacity: 1.0)
 
     public init(store: BrowserStore) {
         self.store = store
@@ -33,18 +36,6 @@ public struct CommandBarView: View {
         return nil
     }
 
-    private var modeBadgeText: String {
-        switch store.commandBarMode {
-        case .newTab:
-            return "NEW TAB"
-        case .editCurrentURL:
-            return "CURRENT TAB"
-        case .newTabInFolder(let folderID):
-            let name = store.activeSpace.folders.first(where: { $0.id == folderID })?.name ?? "FOLDER"
-            return "IN \(name.uppercased())"
-        }
-    }
-
     private var suggestions: [CommandSuggestion] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -52,13 +43,13 @@ public struct CommandBarView: View {
         if trimmed.hasPrefix(">") {
             let filter = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces).lowercased()
             let actions = builtInActions()
-            if filter.isEmpty { return actions }
-            return actions.filter { item in
-                if case .action(_, let title, let subtitle, _, _) = item {
-                    return title.lowercased().contains(filter) || subtitle.lowercased().contains(filter)
+            let matched = filter.isEmpty ? actions : actions.filter { item in
+                if case .action(_, let title, _, _) = item {
+                    return title.lowercased().contains(filter)
                 }
                 return false
             }
+            return Array(matched.prefix(Self.maxVisibleSuggestions))
         }
 
         var items: [CommandSuggestion] = []
@@ -74,11 +65,13 @@ public struct CommandBarView: View {
             }
         }
 
-        // Matching open tabs across all Spaces
+        // Matching open tabs across Spaces (prioritizing active Space and recently accessed)
         if targetFolderID == nil {
             let lower = trimmed.lowercased()
-            for space in store.spaces {
-                for tab in space.tabs {
+            let sortedSpaces = store.spaces.sorted { a, _ in a.id == store.activeSpaceID }
+            for space in sortedSpaces {
+                let tabs = space.tabs.sorted { $0.lastAccessedAt > $1.lastAccessedAt }
+                for tab in tabs {
                     if lower.isEmpty
                         || tab.displayTitle.lowercased().contains(lower)
                         || tab.urlString.lowercased().contains(lower) {
@@ -88,143 +81,103 @@ public struct CommandBarView: View {
             }
         }
 
-        if trimmed.isEmpty && targetFolderID == nil {
-            items.append(contentsOf: builtInActions().prefix(3))
-        }
-
-        return Array(items.prefix(9))
+        // Keep initial list calm & low cognitive load: strictly cap at 5 items
+        return Array(items.prefix(Self.maxVisibleSuggestions))
     }
 
     private func builtInActions() -> [CommandSuggestion] {
         [
-            .action(
-                id: "pin-tab",
-                title: "Pin / Unpin Active Tab",
-                subtitle: "Move active tab to or from Pinned shelf (⌘D)",
-                icon: "pin.fill"
-            ) {
+            .action(id: "pin-tab", title: "Pin / Unpin Active Tab (⌘D)", icon: "pin.fill") {
                 store.togglePinActiveTab()
             },
-            .action(
-                id: "new-folder",
-                title: "New Folder",
-                subtitle: "Create a folder in \(store.activeSpace.name) (⌘⇧F)",
-                icon: "folder.badge.plus"
-            ) {
+            .action(id: "new-folder", title: "New Folder (⌘⇧F)", icon: "folder.badge.plus") {
                 store.presentNewFolderSheet(parentFolderID: nil)
             },
-            .action(
-                id: "toggle-dark",
-                title: "Toggle Forced Dark Mode",
-                subtitle: "Switch Dark Reader mode on/off (⌘⇧D)",
-                icon: "moon.fill"
-            ) {
+            .action(id: "toggle-dark", title: "Toggle Forced Dark Mode (⌘⇧D)", icon: "moon.fill") {
                 store.toggleDarkModeQuick()
             },
-            .action(
-                id: "toggle-adblock",
-                title: "Toggle Ad Blocker for Current Site",
-                subtitle: "Pause or resume ad blocking on current domain (⌘⇧B)",
-                icon: "shield.lefthalf.filled"
-            ) {
+            .action(id: "toggle-adblock", title: "Toggle Ad Blocker for Site (⌘⇧B)", icon: "shield.lefthalf.filled") {
                 store.toggleAdBlockForCurrentSite()
             },
-            .action(
-                id: "open-safari",
-                title: "Open Current Page in Safari (DRM Handoff)",
-                subtitle: "Hand off DRM video or Safari-only pages (⌘⇧O)",
-                icon: "safari"
-            ) {
-                store.openCurrentInSafari()
-            },
-            .action(
-                id: "toggle-history",
-                title: "Toggle Browsing History",
-                subtitle: "Slide out the History panel from the left (⌘Y)",
-                icon: "clock.arrow.circlepath"
-            ) {
+            .action(id: "toggle-history", title: "Toggle Browsing History (⌘Y)", icon: "clock.arrow.circlepath") {
                 store.toggleHistoryDrawer()
             },
-            .action(
-                id: "toggle-sidebar",
-                title: "Toggle Sidebar",
-                subtitle: "Show or hide the vertical sidebar (⌘S)",
-                icon: "sidebar.left"
-            ) {
+            .action(id: "open-safari", title: "Open in Safari — DRM Handoff (⌘⇧O)", icon: "safari") {
+                store.openCurrentInSafari()
+            },
+            .action(id: "toggle-sidebar", title: "Toggle Sidebar (⌘S)", icon: "sidebar.left") {
                 store.toggleSidebar()
             },
-            .action(
-                id: "copy-url",
-                title: "Copy Current URL",
-                subtitle: "Copy active tab URL to clipboard (⌘⇧C)",
-                icon: "link"
-            ) {
+            .action(id: "copy-url", title: "Copy Current URL (⌘⇧C)", icon: "link") {
                 store.copyCurrentURL()
             },
-            .action(
-                id: "clear-today",
-                title: "Clear Today Tabs",
-                subtitle: "Close all unpinned tabs in the current Space (⌘⇧K)",
-                icon: "sparkles"
-            ) {
+            .action(id: "clear-today", title: "Clear Today Tabs (⌘⇧K)", icon: "sparkles") {
                 store.clearTodayTabs()
             },
-            .action(
-                id: "new-space",
-                title: "Create New Space",
-                subtitle: "Add a Space with its own isolated cookie profile (⌘⇧N)",
-                icon: "plus.square.on.square"
-            ) {
+            .action(id: "new-space", title: "Create New Space (⌘⇧N)", icon: "plus.square.on.square") {
                 store.editingSpaceID = nil
                 store.isSpaceEditorPresented = true
             }
         ]
     }
 
+    private var placeholderText: String {
+        switch store.commandBarMode {
+        case .newTab:
+            return "Search or Enter URL..."
+        case .editCurrentURL:
+            return "Search or Enter URL..."
+        case .newTabInFolder(let folderID):
+            let name = store.activeSpace.folders.first(where: { $0.id == folderID })?.name ?? "Folder"
+            return "New tab in \(name)..."
+        }
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
-            Color.black.opacity(0.32)
+            Color.black.opacity(0.28)
                 .ignoresSafeArea()
                 .onTapGesture {
                     dismiss()
                 }
 
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: store.commandBarMode == .editCurrentURL ? "globe" : "magnifyingglass")
-                        .font(.system(size: 16, weight: .medium))
+                // Arc-style single-row search input
+                HStack(spacing: 11) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    TextField(
-                        store.commandBarMode == .editCurrentURL
-                            ? "Edit URL or search…"
-                            : "Search, enter URL, or type > for commands…",
-                        text: $query
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 17, weight: .regular))
-                    .focused($isInputFocused)
-                    .onSubmit {
-                        executeSelected()
-                    }
-                    .onChange(of: query) { _, _ in
-                        selectedIndex = 0
-                    }
+                    TextField(placeholderText, text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 15, weight: .regular))
+                        .focused($isInputFocused)
+                        .onSubmit {
+                            executeSelected()
+                        }
+                        .onChange(of: query) { _, _ in
+                            selectedIndex = 0
+                        }
 
-                    Text(modeBadgeText)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.quaternary, in: Capsule())
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.vertical, 13)
 
                 if !suggestions.isEmpty {
                     Divider()
+                        .opacity(0.45)
 
-                    VStack(spacing: 2) {
+                    VStack(spacing: 3) {
                         ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
                             suggestionRow(suggestion, isSelected: index == selectedIndex)
                                 .contentShape(RoundedRectangle(cornerRadius: 8))
@@ -239,17 +192,22 @@ public struct CommandBarView: View {
                                 }
                         }
                     }
-                    .padding(8)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
                 }
             }
-            .frame(width: 600)
-            .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(.white.opacity(0.18), lineWidth: 1)
+            .frame(width: 560)
+            .background(
+                Color(.sRGB, red: 0.11, green: 0.11, blue: 0.13, opacity: 0.96),
+                in: RoundedRectangle(cornerRadius: 12)
             )
-            .shadow(color: .black.opacity(0.35), radius: 30, y: 14)
-            .padding(.top, 90)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(.white.opacity(0.12), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
+            .environment(\.colorScheme, .dark)
+            .padding(.top, 148)
         }
         .onAppear {
             if store.commandBarMode == .editCurrentURL {
@@ -285,62 +243,92 @@ public struct CommandBarView: View {
         HStack(spacing: 10) {
             switch suggestion {
             case .openURL(_, let displayURL):
-                Image(systemName: "arrow.right.circle.fill")
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(displayURL)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .lineLimit(1)
-                    Text(store.commandBarMode == .editCurrentURL ? "Navigate current tab" : "Open in new tab")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Image(systemName: "globe")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(isSelected ? .white : .secondary)
+                    .frame(width: 20, height: 20)
+
+                Text(displayURL)
+                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                trailingPill(label: store.commandBarMode == .editCurrentURL ? "Go to URL" : "Open URL", isSelected: isSelected)
+
             case .searchWeb(let text):
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(text)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .lineLimit(1)
-                    Text("Search Google")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            case .switchTab(let space, let tab):
-                FaviconView(host: URLResolver.host(for: tab.url), fallbackText: tab.displayTitle, size: 15)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(tab.displayTitle)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .lineLimit(1)
-                    Text("\(space.name) — \(tab.displayHost)")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Text("Switch")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-            case .action(_, let title, let subtitle, let icon, _):
-                Image(systemName: icon)
-                    .foregroundStyle(.purple)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
+                    .font(.system(size: 13))
+                    .foregroundStyle(isSelected ? .white : .secondary)
+                    .frame(width: 20, height: 20)
 
-            Spacer(minLength: 0)
+                Text(text)
+                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                trailingPill(label: "Search Google", isSelected: isSelected)
+
+            case .switchTab(_, let tab):
+                FaviconView(
+                    host: URLResolver.host(for: tab.url),
+                    fallbackText: tab.displayTitle,
+                    size: 16,
+                    isDarkBackground: true
+                )
+                .frame(width: 20, height: 20)
+
+                Text(tab.displayTitle)
+                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                trailingPill(label: "Switch to Tab", isSelected: isSelected)
+
+            case .action(_, let title, let icon, _):
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isSelected ? .white : .secondary)
+                    .frame(width: 20, height: 20)
+
+                Text(title)
+                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+            }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? Color.accentColor.opacity(0.22) : .clear)
+                .fill(isSelected ? Self.arcSelectionBlue : .clear)
         )
+    }
+
+    private func trailingPill(label: String, isSelected: Bool) -> some View {
+        HStack(spacing: 7) {
+            Text(label)
+                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(isSelected ? .white.opacity(0.95) : .secondary.opacity(0.8))
+
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(isSelected ? Self.arcSelectionBlue : .secondary)
+                .frame(width: 20, height: 20)
+                .background(
+                    isSelected ? Color.white : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+        }
     }
 
     private func executeSelected() {
@@ -363,7 +351,7 @@ public struct CommandBarView: View {
             openByCurrentMode(text)
         case .switchTab(let space, let tab):
             store.selectTab(tab.id, inSpaceID: space.id)
-        case .action(_, _, _, _, let run):
+        case .action(_, _, _, let run):
             run()
         }
         dismiss()

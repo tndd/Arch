@@ -85,6 +85,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
         let weakHandler = WeakScriptMessageHandler(self)
         controller.add(weakHandler, name: "archAdBlock")
+        controller.add(weakHandler, name: "archFavicon")
 
         updateUserScripts(
             adBlockSettings: adBlockSettings,
@@ -110,6 +111,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAdBlock")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archFavicon")
         webView.removeFromSuperview()
     }
 
@@ -164,7 +166,66 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
             )
             controller.addUserScript(adScript)
         }
+
+        let faviconObserverScript = WKUserScript(
+            source: Self.faviconExtractorJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(faviconObserverScript)
     }
+
+    private static let faviconExtractorJS: String = """
+    (function() {
+        let lastSent = '';
+        function pickBestIcon() {
+            const links = Array.from(document.querySelectorAll('link[rel~="icon"]'));
+            if (!links.length) return;
+            const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            let bestHref = '';
+            let bestScore = -999;
+
+            for (const link of links) {
+                const href = link.href;
+                if (!href || !href.startsWith('http')) continue;
+                const rel = (link.getAttribute('rel') || '').toLowerCase();
+                if (rel.includes('mask-icon') || rel.includes('apple-touch-icon')) continue;
+                const type = (link.getAttribute('type') || '').toLowerCase();
+                const media = (link.getAttribute('media') || '').toLowerCase();
+                const lower = href.toLowerCase();
+
+                let score = 10;
+                if (type.includes('svg') || lower.endsWith('.svg')) score += 40;
+                else if (type.includes('png') || lower.endsWith('.png')) score += 25;
+                if (media.includes('dark')) score += prefersDark ? 60 : -50;
+                if (media.includes('light')) score += prefersDark ? -30 : 60;
+                if (lower.includes('dark')) score += prefersDark ? 20 : -20;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestHref = href;
+                }
+            }
+
+            if (bestHref && bestHref !== lastSent) {
+                lastSent = bestHref;
+                try {
+                    window.webkit?.messageHandlers?.archFavicon?.postMessage({
+                        host: window.location.hostname || '',
+                        href: bestHref
+                    });
+                } catch (_) {}
+            }
+        }
+
+        pickBestIcon();
+        setTimeout(pickBestIcon, 600);
+        if (document.head) {
+            const obs = new MutationObserver(() => pickBestIcon());
+            obs.observe(document.head, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+        }
+    })();
+    """
 
     public func applyDarkModeLive(settings: DarkModeSettings) {
         let host = URLResolver.host(for: webView.url ?? runtime.url)
@@ -301,11 +362,20 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
     // MARK: - WKScriptMessageHandler
 
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "archAdBlock",
-              let body = message.body as? [String: Any],
-              let count = body["blocked"] as? Int else {
+        if message.name == "archAdBlock",
+           let body = message.body as? [String: Any],
+           let count = body["blocked"] as? Int {
+            runtime.blockedCount = count
             return
         }
-        runtime.blockedCount = count
+
+        if message.name == "archFavicon",
+           let body = message.body as? [String: Any],
+           let rawHost = body["host"] as? String,
+           let href = body["href"] as? String,
+           let url = URL(string: href) {
+            let normalized = rawHost.lowercased().hasPrefix("www.") ? String(rawHost.lowercased().dropFirst(4)) : rawHost.lowercased()
+            FaviconCache.shared.registerLiveIconURL(url, forHost: normalized)
+        }
     }
 }

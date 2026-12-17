@@ -157,14 +157,29 @@ struct ArchCheck {
         }
         check("BrowserStore Cmd+D Pin, Folders, History, Zoom, Appearance, and Persistence", storeOK)
 
-        // 7. FaviconImageProcessor strips opaque white matte & inverts monochrome glyph on dark themes
+        // 7. Favicon HTML <link rel="icon"> discovery & alpha-preserving monochrome tinting
+        let sampleHTML = """
+        <html><head>
+          <link rel="icon" type="image/png" href="/legacy.png">
+          <link rel="icon" type="image/svg+xml" media="(prefers-color-scheme: light)" href="/favicon-light.svg">
+          <link rel="icon" type="image/svg+xml" media="(prefers-color-scheme: dark)" href="/favicon-dark.svg">
+        </head></html>
+        """
+        let darkCandidates = FaviconImageProcessor.extractIconURLs(
+            fromHTML: sampleHTML,
+            baseURL: URL(string: "https://github.com")!,
+            isDarkBackground: true
+        )
+        check("Favicon HTML extractor prioritizes dark SVG icon", darkCandidates.first?.absoluteString == "https://github.com/favicon-dark.svg")
+
         let faviconOK: Bool = {
+            // Transparent canvas with dark monochrome circle (like GitHub's favicon.svg)
             let size = NSSize(width: 64, height: 64)
             let img = NSImage(size: size)
             img.lockFocus()
-            NSColor.white.setFill()
+            NSColor.clear.setFill()
             NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
-            NSColor.black.setFill()
+            NSColor(srgbRed: 0.14, green: 0.16, blue: 0.18, alpha: 1.0).setFill()
             NSBezierPath(ovalIn: NSRect(x: 16, y: 16, width: 32, height: 32)).fill()
             img.unlockFocus()
 
@@ -175,15 +190,13 @@ struct ArchCheck {
                 return false
             }
             let bytesPerRow = cg.bytesPerRow
-            // Corner (0,0) must now be transparent
             let cornerAlpha = data[3]
-            // Center (32,32) must now be crisp white & opaque
             let centerOffset = 32 * bytesPerRow + 32 * 4
             let centerR = data[centerOffset]
             let centerA = data[centerOffset + 3]
             return cornerAlpha < 10 && centerR > 230 && centerA > 230
         }()
-        check("FaviconImageProcessor converts white-matte monochrome icon to transparent white glyph", faviconOK)
+        check("FaviconImageProcessor cleanly tints transparent dark monochrome icon to white", faviconOK)
 
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {

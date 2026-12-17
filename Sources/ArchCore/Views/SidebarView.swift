@@ -229,11 +229,13 @@ public struct SidebarView: View {
 
     private var favoritesGrid: some View {
         let colCount = max(2, min(4, appearance.favoriteColumns))
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: colCount)
-        let tileHeight = (colCount >= 4 ? 34.0 : (colCount == 3 ? 38.0 : 42.0)) * uiScale
-        let iconSize = (colCount >= 4 ? 15.0 : 18.0) * uiScale
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
+        let rawScale = CGFloat(appearance.uiScale)
+        let tileHeight = (colCount >= 4 ? 36.0 : (colCount == 3 ? 40.0 : 44.0)) * rawScale
+        // Match Arc's restrained favorite glyph size (~same to +1pt vs normal sidebar tab icons)
+        let iconSize = (colCount >= 4 ? 15.0 : 17.0) * rawScale
 
-        return LazyVGrid(columns: columns, spacing: 6) {
+        return LazyVGrid(columns: columns, spacing: 7) {
             ForEach(store.activeSpace.favoriteTabs) { tab in
                 let isSelected = store.activeTab?.id == tab.id
                 Button {
