@@ -7,6 +7,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     public var spaces: [Space]
     public var activeSpaceID: UUID?
     public var isSidebarVisible: Bool
+    public var sidebarWidth: Double
     public var adBlockSettings: AdBlockSettings
     public var darkModeSettings: DarkModeSettings
     public var appearanceSettings: AppearanceSettings
@@ -16,6 +17,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         spaces: [Space],
         activeSpaceID: UUID?,
         isSidebarVisible: Bool,
+        sidebarWidth: Double = 224,
         adBlockSettings: AdBlockSettings,
         darkModeSettings: DarkModeSettings,
         appearanceSettings: AppearanceSettings = AppearanceSettings(),
@@ -24,6 +26,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         self.spaces = spaces
         self.activeSpaceID = activeSpaceID
         self.isSidebarVisible = isSidebarVisible
+        self.sidebarWidth = sidebarWidth
         self.adBlockSettings = adBlockSettings
         self.darkModeSettings = darkModeSettings
         self.appearanceSettings = appearanceSettings
@@ -31,7 +34,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, activeSpaceID, isSidebarVisible, adBlockSettings, darkModeSettings, appearanceSettings, siteZoomLevels
+        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, siteZoomLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -39,6 +42,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         spaces = try c.decode([Space].self, forKey: .spaces)
         activeSpaceID = try c.decodeIfPresent(UUID.self, forKey: .activeSpaceID)
         isSidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .isSidebarVisible) ?? true
+        sidebarWidth = try c.decodeIfPresent(Double.self, forKey: .sidebarWidth) ?? 224
         adBlockSettings = try c.decodeIfPresent(AdBlockSettings.self, forKey: .adBlockSettings) ?? AdBlockSettings()
         darkModeSettings = try c.decodeIfPresent(DarkModeSettings.self, forKey: .darkModeSettings) ?? DarkModeSettings()
         appearanceSettings = try c.decodeIfPresent(AppearanceSettings.self, forKey: .appearanceSettings) ?? AppearanceSettings()
@@ -111,6 +115,7 @@ public final class BrowserStore {
             self.spaces = loaded.spaces
             self.activeSpaceID = loaded.activeSpaceID ?? loaded.spaces[0].id
             self.isSidebarVisible = loaded.isSidebarVisible
+            self.sidebarWidth = CGFloat(min(380, max(180, loaded.sidebarWidth)))
             initialAdBlock = loaded.adBlockSettings
             self.adBlockSettings = initialAdBlock
             self.darkModeSettings = loaded.darkModeSettings
@@ -121,6 +126,7 @@ public final class BrowserStore {
             self.spaces = defaults
             self.activeSpaceID = defaults[0].id
             self.isSidebarVisible = true
+            self.sidebarWidth = 224
             initialAdBlock = AdBlockSettings()
             self.adBlockSettings = initialAdBlock
             self.darkModeSettings = DarkModeSettings()
@@ -876,6 +882,14 @@ public final class BrowserStore {
         scheduleSave()
     }
 
+    public func setSidebarWidth(_ width: CGFloat) {
+        let clamped = min(380, max(180, width))
+        if abs(sidebarWidth - clamped) > 0.1 {
+            sidebarWidth = clamped
+            scheduleSave()
+        }
+    }
+
     public func showToast(_ message: String) {
         toastMessage = message
         toastWorkItem?.cancel()
@@ -1085,6 +1099,7 @@ public final class BrowserStore {
             spaces: spaces,
             activeSpaceID: activeSpaceID,
             isSidebarVisible: isSidebarVisible,
+            sidebarWidth: Double(sidebarWidth),
             adBlockSettings: adBlockSettings,
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,
@@ -1103,6 +1118,7 @@ public final class BrowserStore {
             spaces: spaces,
             activeSpaceID: activeSpaceID,
             isSidebarVisible: isSidebarVisible,
+            sidebarWidth: Double(sidebarWidth),
             adBlockSettings: adBlockSettings,
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,

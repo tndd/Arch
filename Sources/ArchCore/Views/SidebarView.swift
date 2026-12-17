@@ -615,7 +615,7 @@ public struct SidebarView: View {
         let topPinned = store.activeSpace.topLevelPinnedTabs
         let rootFolders = store.activeSpace.childFolders(of: nil)
 
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 4) {
             ForEach(topPinned) { tab in
                 tabRow(tab, indentLevel: 0)
             }
@@ -701,7 +701,7 @@ public struct SidebarView: View {
     }
 
     private var todaySection: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 4) {
             ForEach(store.activeSpace.todayTabs) { tab in
                 tabRow(tab, indentLevel: 0)
             }
@@ -1070,7 +1070,7 @@ private struct FolderTreeView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             ZStack {
                 if isLifted {
                     RoundedRectangle(cornerRadius: 8)

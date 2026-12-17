@@ -36,8 +36,15 @@ public struct MainWindowView: View {
                         .transition(.move(edge: .leading).combined(with: .opacity))
 
                     // Native AppKit resize divider (mouseDownCanMoveWindow = false)
-                    SidebarResizeHandleView(width: $store.sidebarWidth, minWidth: 180, maxWidth: 380)
-                        .frame(width: 6)
+                    SidebarResizeHandleView(
+                        width: Binding(
+                            get: { store.sidebarWidth },
+                            set: { store.setSidebarWidth($0) }
+                        ),
+                        minWidth: 180,
+                        maxWidth: 380
+                    )
+                    .frame(width: 6)
                 }
 
                 // Web content canvas with Arc's ultra-thin bezel (6pt top/right/bottom)

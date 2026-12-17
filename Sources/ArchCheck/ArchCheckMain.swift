@@ -153,6 +153,9 @@ struct ArchCheck {
             store.reorderOrMoveTab(todayTab.id, onto: fav2.id)
             let promotedToFavorite = store.activeSpace.favoriteTabs.contains(where: { $0.id == todayTab.id })
 
+            // Persist custom sidebar width
+            store.setSidebarWidth(292)
+
             store.saveImmediately()
 
             let reloaded = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
@@ -175,6 +178,7 @@ struct ArchCheck {
                 && reloaded.appearanceSettings.uiScale == 1.15
                 && reloaded.appearanceSettings.favoriteColumns == 3
                 && abs(reloaded.effectivePageZoom(forHost: "example.org") - 1.1) < 0.001
+                && abs(reloaded.sidebarWidth - 292) < 0.1
         }
         check("BrowserStore Cmd+D Pin, Folders, Drag Reorder, History, Zoom, Appearance, and Persistence", storeOK)
 
