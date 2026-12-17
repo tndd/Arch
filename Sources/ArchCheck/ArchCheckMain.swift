@@ -231,6 +231,14 @@ struct ArchCheck {
             migratedAppearance?.uiScale == 1.0 && migratedAppearance?.sidebarFontSize == 15.0
         )
 
+        // 9. OverlayScrollbarEngine generates floating Shadow DOM scrollbar & cleanup script
+        let enabledSB = OverlayScrollbarEngine.scriptSource(isEnabled: true)
+        let disabledSB = OverlayScrollbarEngine.scriptSource(isEnabled: false)
+        check(
+            "OverlayScrollbarEngine emits Shadow DOM overlay and cleanup scripts",
+            enabledSB.contains("attachShadow") && enabledSB.contains("scrollbar-width: none") && disabledSB.contains("remove()")
+        )
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

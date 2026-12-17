@@ -50,7 +50,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         contentRuleList: WKContentRuleList?,
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
-        darkModeSettings: DarkModeSettings
+        darkModeSettings: DarkModeSettings,
+        useOverlayScrollbars: Bool = true
     ) {
         self.tabID = tab.id
         self.spaceID = space.id
@@ -90,7 +91,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         updateUserScripts(
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlock,
-            darkModeSettings: darkModeSettings
+            darkModeSettings: darkModeSettings,
+            useOverlayScrollbars: useOverlayScrollbars
         )
 
         setupObservations()
@@ -124,7 +126,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         contentRuleList: WKContentRuleList?,
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
-        darkModeSettings: DarkModeSettings
+        darkModeSettings: DarkModeSettings,
+        useOverlayScrollbars: Bool = true
     ) {
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
@@ -134,14 +137,16 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         updateUserScripts(
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlock,
-            darkModeSettings: darkModeSettings
+            darkModeSettings: darkModeSettings,
+            useOverlayScrollbars: useOverlayScrollbars
         )
     }
 
     public func updateUserScripts(
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
-        darkModeSettings: DarkModeSettings
+        darkModeSettings: DarkModeSettings,
+        useOverlayScrollbars: Bool = true
     ) {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
@@ -153,6 +158,15 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
             forMainFrameOnly: true
         )
         controller.addUserScript(darkScript)
+
+        if useOverlayScrollbars {
+            let scrollbarScript = WKUserScript(
+                source: OverlayScrollbarEngine.scriptSource(isEnabled: true),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            controller.addUserScript(scrollbarScript)
+        }
 
         let cosmeticSource = AdBlockEngine.cosmeticUserScriptSource(
             settings: adBlockSettings,
@@ -231,6 +245,11 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let host = URLResolver.host(for: webView.url ?? runtime.url)
         let config = settings.effectiveConfig(forHost: host)
         let script = DarkModeEngine.liveUpdateScript(for: config)
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    public func applyOverlayScrollbarLive(isEnabled: Bool) {
+        let script = OverlayScrollbarEngine.scriptSource(isEnabled: isEnabled)
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 

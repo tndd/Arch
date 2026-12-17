@@ -121,6 +121,11 @@ public struct SettingsView: View {
                         step: 1.0
                     )
                 }
+
+                Toggle("Floating Overlay Scrollbars", isOn: Binding(
+                    get: { store.appearanceSettings.useOverlayScrollbars },
+                    set: { enabled in store.updateAppearance { $0.useOverlayScrollbars = enabled } }
+                ))
             }
 
             Section {

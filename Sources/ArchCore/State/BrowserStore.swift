@@ -213,7 +213,8 @@ public final class BrowserStore {
             contentRuleList: compiledContentRuleList,
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlockRules,
-            darkModeSettings: darkModeSettings
+            darkModeSettings: darkModeSettings,
+            useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
         )
 
         managed.onMetadataChanged = { [weak self] tabID, title, urlString in
@@ -939,7 +940,8 @@ public final class BrowserStore {
                 contentRuleList: ruleList,
                 adBlockSettings: adBlockSettings,
                 compiledAdBlock: compiled,
-                darkModeSettings: darkModeSettings
+                darkModeSettings: darkModeSettings,
+                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
             )
         }
         if reloadActive {
@@ -991,9 +993,23 @@ public final class BrowserStore {
             managed.updateUserScripts(
                 adBlockSettings: adBlockSettings,
                 compiledAdBlock: compiledAdBlockRules,
-                darkModeSettings: darkModeSettings
+                darkModeSettings: darkModeSettings,
+                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
             )
             managed.applyDarkModeLive(settings: darkModeSettings)
+        }
+    }
+
+    private func applyOverlayScrollbarEverywhere() {
+        let enabled = appearanceSettings.useOverlayScrollbars
+        for managed in managedTabs.values {
+            managed.updateUserScripts(
+                adBlockSettings: adBlockSettings,
+                compiledAdBlock: compiledAdBlockRules,
+                darkModeSettings: darkModeSettings,
+                useOverlayScrollbars: enabled
+            )
+            managed.applyOverlayScrollbarLive(isEnabled: enabled)
         }
     }
 
@@ -1077,9 +1093,13 @@ public final class BrowserStore {
 
     public func updateAppearance(_ mutate: (inout AppearanceSettings) -> Void) {
         let previousDefaultZoom = appearanceSettings.defaultPageZoom
+        let previousOverlayScrollbar = appearanceSettings.useOverlayScrollbars
         mutate(&appearanceSettings)
         if abs(previousDefaultZoom - appearanceSettings.defaultPageZoom) > 0.001 {
             applyZoomEverywhere()
+        }
+        if previousOverlayScrollbar != appearanceSettings.useOverlayScrollbars {
+            applyOverlayScrollbarEverywhere()
         }
         scheduleSave()
     }
@@ -1087,6 +1107,7 @@ public final class BrowserStore {
     public func resetAppearanceToDefaults() {
         appearanceSettings = AppearanceSettings()
         applyZoomEverywhere()
+        applyOverlayScrollbarEverywhere()
         scheduleSave()
         showToast("Reset appearance to defaults")
     }

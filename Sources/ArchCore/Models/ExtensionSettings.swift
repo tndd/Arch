@@ -127,6 +127,8 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
     public var bezelThickness: Double
     /// Default web page zoom factor (1.0 = 100%, range 0.5...3.0).
     public var defaultPageZoom: Double
+    /// Use floating overlay scrollbars instead of dedicated scrollbar lanes on web pages.
+    public var useOverlayScrollbars: Bool
     /// Tracks UI scale calibration migrations so old saved states automatically adopt the new 100% baseline.
     public var calibrationVersion: Int
 
@@ -136,6 +138,7 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         favoriteColumns: Int = 2,
         bezelThickness: Double = 6.0,
         defaultPageZoom: Double = 1.0,
+        useOverlayScrollbars: Bool = true,
         calibrationVersion: Int = AppearanceSettings.currentCalibrationVersion
     ) {
         self.sidebarFontSize = sidebarFontSize
@@ -143,11 +146,12 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         self.favoriteColumns = favoriteColumns
         self.bezelThickness = bezelThickness
         self.defaultPageZoom = defaultPageZoom
+        self.useOverlayScrollbars = useOverlayScrollbars
         self.calibrationVersion = calibrationVersion
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom, calibrationVersion
+        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom, useOverlayScrollbars, calibrationVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -170,6 +174,7 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         self.favoriteColumns = try c.decodeIfPresent(Int.self, forKey: .favoriteColumns) ?? 2
         self.bezelThickness = try c.decodeIfPresent(Double.self, forKey: .bezelThickness) ?? 6.0
         self.defaultPageZoom = try c.decodeIfPresent(Double.self, forKey: .defaultPageZoom) ?? 1.0
+        self.useOverlayScrollbars = try c.decodeIfPresent(Bool.self, forKey: .useOverlayScrollbars) ?? true
         self.calibrationVersion = Self.currentCalibrationVersion
     }
 }

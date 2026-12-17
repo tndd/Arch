@@ -22,6 +22,11 @@ struct ArchApp: App {
     @NSApplicationDelegateAdaptor(ArchAppDelegate.self) private var appDelegate
     @State private var store = BrowserStore()
 
+    init() {
+        // Prefer overlay scrollbars inside Arch's own process without altering global macOS settings
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+    }
+
     var body: some Scene {
         WindowGroup("Arch") {
             MainWindowView(store: store)
