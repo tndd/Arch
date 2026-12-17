@@ -1,36 +1,240 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-private enum SidebarDragItem {
-    case tab(UUID)
-    case folder(UUID)
+@MainActor
+@Observable
+private final class SidebarDragSession {
+    var draggingTabID: UUID?
+    var draggingFolderID: UUID?
+    var lastSwapTime: Date = .distantPast
+    private var monitorTask: Task<Void, Never>?
 
-    static func encodeTab(_ id: UUID) -> String {
-        "tab:\(id.uuidString)"
+    var isDragging: Bool {
+        draggingTabID != nil || draggingFolderID != nil
     }
 
-    static func encodeFolder(_ id: UUID) -> String {
-        "folder:\(id.uuidString)"
+    func beginDraggingTab(_ id: UUID) {
+        draggingTabID = id
+        draggingFolderID = nil
+        startReleaseMonitor()
     }
 
-    static func decode(_ raw: String) -> SidebarDragItem? {
-        if raw.hasPrefix("tab:"), let id = UUID(uuidString: String(raw.dropFirst(4))) {
-            return .tab(id)
+    func beginDraggingFolder(_ id: UUID) {
+        draggingFolderID = id
+        draggingTabID = nil
+        startReleaseMonitor()
+    }
+
+    func canSwapNow() -> Bool {
+        let now = Date()
+        if now.timeIntervalSince(lastSwapTime) < 0.08 {
+            return false
         }
-        if raw.hasPrefix("folder:"), let id = UUID(uuidString: String(raw.dropFirst(7))) {
-            return .folder(id)
+        lastSwapTime = now
+        return true
+    }
+
+    func endDrag() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        withAnimation(.easeOut(duration: 0.14)) {
+            draggingTabID = nil
+            draggingFolderID = nil
         }
-        if let id = UUID(uuidString: raw) {
-            return .tab(id)
+    }
+
+    /// Ensures the lifted state always settles even if the user cancels a drag outside the window or via Esc.
+    private func startReleaseMonitor() {
+        monitorTask?.cancel()
+        monitorTask = Task { @MainActor [weak self] in
+            // Wait briefly for AppKit drag session to engage mouse button
+            try? await Task.sleep(for: .milliseconds(160))
+            while !Task.isCancelled {
+                if (NSEvent.pressedMouseButtons & 1) == 0 {
+                    self?.endDrag()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(60))
+            }
         }
-        return nil
+    }
+}
+
+private struct TabLiveReorderDropDelegate: DropDelegate {
+    let targetTabID: UUID
+    let store: BrowserStore
+    let dragSession: SidebarDragSession
+
+    func dropEntered(info: DropInfo) {
+        guard let sourceID = dragSession.draggingTabID,
+              sourceID != targetTabID,
+              dragSession.canSwapNow() else {
+            return
+        }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            store.reorderOrMoveTab(sourceID, onto: targetTabID)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragSession.endDrag()
+        return true
+    }
+}
+
+private struct FavoritesAreaDropDelegate: DropDelegate {
+    let store: BrowserStore
+    let dragSession: SidebarDragSession
+    @Binding var isTargeted: Bool
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        guard let sourceID = dragSession.draggingTabID,
+              let tab = store.activeSpace.tabs.first(where: { $0.id == sourceID }),
+              !tab.isFavorite,
+              dragSession.canSwapNow() else {
+            return
+        }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            store.moveTabToFavorites(sourceID, before: nil)
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        dragSession.endDrag()
+        return true
+    }
+}
+
+private struct PinnedSectionDropDelegate: DropDelegate {
+    let store: BrowserStore
+    let dragSession: SidebarDragSession
+    @Binding var isTargeted: Bool
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        guard dragSession.canSwapNow() else { return }
+        if let sourceTabID = dragSession.draggingTabID,
+           let tab = store.activeSpace.tabs.first(where: { $0.id == sourceTabID }),
+           (!tab.isPinned || tab.isFavorite || tab.folderID != nil) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.moveTabToPinned(sourceTabID, folderID: nil, before: nil)
+            }
+        } else if let sourceFolderID = dragSession.draggingFolderID,
+                  let folder = store.activeSpace.folders.first(where: { $0.id == sourceFolderID }),
+                  folder.parentFolderID != nil {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.moveFolder(sourceFolderID, intoParent: nil)
+            }
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        dragSession.endDrag()
+        return true
+    }
+}
+
+private struct TodaySectionDropDelegate: DropDelegate {
+    let store: BrowserStore
+    let dragSession: SidebarDragSession
+    @Binding var isTargeted: Bool
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        guard let sourceTabID = dragSession.draggingTabID,
+              let tab = store.activeSpace.tabs.first(where: { $0.id == sourceTabID }),
+              (tab.isPinned || tab.isFavorite),
+              dragSession.canSwapNow() else {
+            return
+        }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            store.moveTabToToday(sourceTabID, before: nil)
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        dragSession.endDrag()
+        return true
+    }
+}
+
+private struct FolderLiveDropDelegate: DropDelegate {
+    let targetFolderID: UUID
+    let store: BrowserStore
+    let dragSession: SidebarDragSession
+    @Binding var isTargeted: Bool
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        guard dragSession.canSwapNow() else { return }
+
+        if let sourceFolderID = dragSession.draggingFolderID,
+           sourceFolderID != targetFolderID {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.reorderFolder(sourceFolderID, onto: targetFolderID)
+            }
+        } else if let sourceTabID = dragSession.draggingTabID,
+                  let tab = store.activeSpace.tabs.first(where: { $0.id == sourceTabID }),
+                  tab.folderID != targetFolderID {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.moveTabToPinned(sourceTabID, folderID: targetFolderID, before: nil)
+            }
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        dragSession.endDrag()
+        return true
     }
 }
 
 public struct SidebarView: View {
     @Bindable public var store: BrowserStore
+    @State private var dragSession = SidebarDragSession()
     @State private var hoveredTabID: UUID?
     @State private var hoveredFolderID: UUID?
-    @State private var dropTargetedTabID: UUID?
     @State private var isSpaceHeaderHovered: Bool = false
     @State private var isSiteControlPresented: Bool = false
     @State private var isFavoritesDropTargeted: Bool = false
@@ -50,7 +254,6 @@ public struct SidebarView: View {
     }
 
     private var uiScale: CGFloat {
-        // Calibrated so 1.0 (100%) equals the previous 120% comfortable spacing
         CGFloat(appearance.uiScale) * 1.2
     }
 
@@ -89,12 +292,10 @@ public struct SidebarView: View {
             compactHeaderBar
             urlBarButton
 
-            // GeometryReader ensures empty space below tabs fills the ScrollView height
-            // so right-clicking anywhere on empty sidebar space opens the context menu (New Folder, etc.).
             GeometryReader { scrollGeo in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8 * uiScale) {
-                        if !store.activeSpace.favoriteTabs.isEmpty {
+                        if !store.activeSpace.favoriteTabs.isEmpty || dragSession.draggingTabID != nil {
                             favoritesGrid
                                 .padding(.top, 2)
                         }
@@ -124,7 +325,7 @@ public struct SidebarView: View {
         .foregroundStyle(primaryText)
     }
 
-    // MARK: - Ultra-compact Single-Line Header (Arc-style: Traffic Lights + ← → ↻ + Sidebar Toggle)
+    // MARK: - Ultra-compact Single-Line Header
 
     private var compactHeaderBar: some View {
         HStack(spacing: 3) {
@@ -257,93 +458,100 @@ public struct SidebarView: View {
         .background(surfaceFill, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Configurable Arc-style Icon Favorites Grid (Draggable & Reorderable)
+    // MARK: - Favorites Grid (Live Spring Reordering — Lifts Original Tile)
 
     private var favoritesGrid: some View {
         let colCount = max(2, min(4, appearance.favoriteColumns))
         let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
         let rawScale = CGFloat(appearance.uiScale)
-        // Matched to the previous 120% calibration so 100% preserves the exact favorite proportions
         let tileHeight = (colCount >= 4 ? 42.0 : (colCount == 3 ? 46.0 : 52.0)) * rawScale
         let iconSize = (colCount >= 4 ? 17.5 : (colCount == 3 ? 19.0 : 20.5)) * rawScale
 
-        return LazyVGrid(columns: columns, spacing: 7) {
-            ForEach(store.activeSpace.favoriteTabs) { tab in
-                let isSelected = store.activeTab?.id == tab.id
-                let isDropTarget = dropTargetedTabID == tab.id
+        return Group {
+            if store.activeSpace.favoriteTabs.isEmpty {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                    .foregroundStyle(isFavoritesDropTargeted ? Color.accentColor : secondaryText.opacity(0.4))
+                    .frame(height: tileHeight)
+                    .overlay {
+                        Text("Drop to add to Favorites")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(secondaryText)
+                    }
+            } else {
+                LazyVGrid(columns: columns, spacing: 7) {
+                    ForEach(store.activeSpace.favoriteTabs) { tab in
+                        let isSelected = store.activeTab?.id == tab.id
+                        let isLifted = dragSession.draggingTabID == tab.id
 
-                FaviconView(
-                    host: URLResolver.host(for: tab.url),
-                    fallbackText: tab.displayTitle,
-                    size: iconSize,
-                    isDarkBackground: isDarkTheme
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: tileHeight)
-                .background(isSelected ? activeSurfaceFill : surfaceFill, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(
-                            isDropTarget
-                                ? Color.accentColor
-                                : (isSelected ? primaryText.opacity(0.28) : .clear),
-                            lineWidth: isDropTarget ? 2 : 1
+                        ZStack {
+                            if isLifted {
+                                // Empty recessed slot while the tile itself is lifted under the cursor
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(surfaceFill.opacity(0.35))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                            .foregroundStyle(primaryText.opacity(0.22))
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: tileHeight)
+                            } else {
+                                favoriteTileContent(tab: tab, isSelected: isSelected, tileHeight: tileHeight, iconSize: iconSize)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 10))
+                        .onTapGesture {
+                            store.selectTab(tab.id)
+                        }
+                        .help(tab.displayTitle)
+                        .onDrag({
+                            dragSession.beginDraggingTab(tab.id)
+                            return NSItemProvider(object: tab.id.uuidString as NSString)
+                        }, preview: {
+                            favoriteTileContent(tab: tab, isSelected: true, tileHeight: tileHeight, iconSize: iconSize)
+                                .frame(width: max(56, (store.sidebarWidth - 32) / CGFloat(colCount)))
+                                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                        })
+                        .onDrop(
+                            of: [UTType.text],
+                            delegate: TabLiveReorderDropDelegate(
+                                targetTabID: tab.id,
+                                store: store,
+                                dragSession: dragSession
+                            )
                         )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10))
-                .onTapGesture {
-                    store.selectTab(tab.id)
-                }
-                .help(tab.displayTitle)
-                .draggable(SidebarDragItem.encodeTab(tab.id)) {
-                    FaviconView(
-                        host: URLResolver.host(for: tab.url),
-                        fallbackText: tab.displayTitle,
-                        size: iconSize,
-                        isDarkBackground: isDarkTheme
-                    )
-                    .frame(width: 56, height: tileHeight)
-                    .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 10))
-                }
-                .dropDestination(for: String.self) { items, _ in
-                    guard let raw = items.first,
-                          case .tab(let sourceID) = SidebarDragItem.decode(raw),
-                          sourceID != tab.id else {
-                        return false
+                        .contextMenu {
+                            tabContextMenu(tab)
+                        }
                     }
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        store.reorderOrMoveTab(sourceID, onto: tab.id)
-                    }
-                    return true
-                } isTargeted: { targeted in
-                    if targeted {
-                        dropTargetedTabID = tab.id
-                    } else if dropTargetedTabID == tab.id {
-                        dropTargetedTabID = nil
-                    }
-                }
-                .contextMenu {
-                    tabContextMenu(tab)
                 }
             }
         }
-        .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(isFavoritesDropTargeted ? Color.accentColor.opacity(0.7) : .clear, lineWidth: 1.5)
+        .onDrop(
+            of: [UTType.text],
+            delegate: FavoritesAreaDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isFavoritesDropTargeted
+            )
         )
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first,
-                  case .tab(let sourceID) = SidebarDragItem.decode(raw) else {
-                return false
-            }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                store.moveTabToFavorites(sourceID, before: nil)
-            }
-            return true
-        } isTargeted: { targeted in
-            isFavoritesDropTargeted = targeted
-        }
+    }
+
+    private func favoriteTileContent(tab: BrowserTab, isSelected: Bool, tileHeight: CGFloat, iconSize: CGFloat) -> some View {
+        FaviconView(
+            host: URLResolver.host(for: tab.url),
+            fallbackText: tab.displayTitle,
+            size: iconSize,
+            isDarkBackground: isDarkTheme
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: tileHeight)
+        .background(isSelected ? activeSurfaceFill : surfaceFill, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isSelected ? primaryText.opacity(0.28) : .clear, lineWidth: 1)
+        )
     }
 
     // MARK: - Space Header with Hover-Only Subtle Horizontal Ellipsis Menu
@@ -415,11 +623,13 @@ public struct SidebarView: View {
             ForEach(rootFolders) { folder in
                 FolderTreeView(
                     store: store,
+                    dragSession: dragSession,
                     folder: folder,
                     depth: 0,
                     fontSize: fontSize,
                     iconSize: rowIconSize,
                     uiScale: uiScale,
+                    sidebarWidth: store.sidebarWidth,
                     hoveredTabID: $hoveredTabID,
                     hoveredFolderID: $hoveredFolderID,
                     primaryText: primaryText,
@@ -432,26 +642,20 @@ public struct SidebarView: View {
                 )
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 6, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 8, alignment: .topLeading)
         .padding(.vertical, 2)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(isPinnedDropTargeted ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 1.5)
+                .stroke(isPinnedDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
         )
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first, let item = SidebarDragItem.decode(raw) else { return false }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                switch item {
-                case .tab(let tabID):
-                    store.moveTabToPinned(tabID, folderID: nil, before: nil)
-                case .folder(let folderID):
-                    store.moveFolder(folderID, intoParent: nil)
-                }
-            }
-            return true
-        } isTargeted: { targeted in
-            isPinnedDropTargeted = targeted
-        }
+        .onDrop(
+            of: [UTType.text],
+            delegate: PinnedSectionDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isPinnedDropTargeted
+            )
+        )
     }
 
     // MARK: - Divider, New Tab, and Today Tabs
@@ -502,23 +706,19 @@ public struct SidebarView: View {
                 tabRow(tab, indentLevel: 0)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 24, alignment: .top)
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(isTodayDropTargeted ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 1.5)
+                .stroke(isTodayDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
         )
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first,
-                  case .tab(let tabID) = SidebarDragItem.decode(raw) else {
-                return false
-            }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                store.moveTabToToday(tabID, before: nil)
-            }
-            return true
-        } isTargeted: { targeted in
-            isTodayDropTargeted = targeted
-        }
+        .onDrop(
+            of: [UTType.text],
+            delegate: TodaySectionDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isTodayDropTargeted
+            )
+        )
     }
 
     // MARK: - Empty Sidebar Area Context Menu
@@ -548,16 +748,82 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Tab Row (Icon matched to font height + Arc-style drag reorder)
+    // MARK: - Tab Row (Live Lifted Drag & Spring Reordering)
 
     private func tabRow(_ tab: BrowserTab, indentLevel: Int) -> some View {
         let isSelected = store.activeTab?.id == tab.id
         let isHovered = hoveredTabID == tab.id
-        let isDropTarget = dropTargetedTabID == tab.id
+        let isLifted = dragSession.draggingTabID == tab.id
         let runtime = store.runtimeState(for: tab.id)
         let isLoaded = store.isTabLoaded(tab.id)
 
-        return HStack(spacing: 8) {
+        return ZStack {
+            if isLifted {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(surfaceFill.opacity(0.32))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .foregroundStyle(primaryText.opacity(0.2))
+                    )
+                    .frame(height: max(28, fontSize + 12 * uiScale))
+                    .padding(.leading, CGFloat(indentLevel * 14))
+            } else {
+                tabRowBody(
+                    tab: tab,
+                    indentLevel: indentLevel,
+                    isSelected: isSelected,
+                    isHovered: isHovered,
+                    runtime: runtime,
+                    isLoaded: isLoaded
+                )
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture {
+            store.selectTab(tab.id)
+        }
+        .onHover { hovering in
+            hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
+        }
+        .onDrag({
+            dragSession.beginDraggingTab(tab.id)
+            return NSItemProvider(object: tab.id.uuidString as NSString)
+        }, preview: {
+            tabRowBody(
+                tab: tab,
+                indentLevel: 0,
+                isSelected: true,
+                isHovered: false,
+                runtime: runtime,
+                isLoaded: isLoaded
+            )
+            .frame(width: max(160, store.sidebarWidth - 20))
+            .background(store.activeSpace.primaryColor.color.opacity(0.95), in: RoundedRectangle(cornerRadius: 8))
+            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        })
+        .onDrop(
+            of: [UTType.text],
+            delegate: TabLiveReorderDropDelegate(
+                targetTabID: tab.id,
+                store: store,
+                dragSession: dragSession
+            )
+        )
+        .contextMenu {
+            tabContextMenu(tab)
+        }
+    }
+
+    private func tabRowBody(
+        tab: BrowserTab,
+        indentLevel: Int,
+        isSelected: Bool,
+        isHovered: Bool,
+        runtime: TabRuntimeState?,
+        isLoaded: Bool
+    ) -> some View {
+        HStack(spacing: 8) {
             if runtime?.isLoading == true {
                 ProgressView()
                     .controlSize(.mini)
@@ -622,63 +888,6 @@ public struct SidebarView: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected ? activeSurfaceFill : (isHovered ? surfaceFill.opacity(0.7) : .clear))
         )
-        .overlay(alignment: .top) {
-            if isDropTarget {
-                HStack(spacing: 0) {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 5, height: 5)
-                    Rectangle()
-                        .fill(Color.accentColor)
-                        .frame(height: 2)
-                }
-                .padding(.horizontal, 6)
-                .offset(y: -1)
-            }
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 8))
-        .onTapGesture {
-            store.selectTab(tab.id)
-        }
-        .onHover { hovering in
-            hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
-        }
-        .draggable(SidebarDragItem.encodeTab(tab.id)) {
-            HStack(spacing: 6) {
-                FaviconView(
-                    host: URLResolver.host(for: runtime?.url ?? tab.url),
-                    fallbackText: tab.displayTitle,
-                    size: rowIconSize,
-                    isDarkBackground: true
-                )
-                Text(tab.displayTitle)
-                    .font(.system(size: fontSize, weight: .medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 8))
-        }
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first,
-                  case .tab(let sourceID) = SidebarDragItem.decode(raw),
-                  sourceID != tab.id else {
-                return false
-            }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                store.reorderOrMoveTab(sourceID, onto: tab.id)
-            }
-            return true
-        } isTargeted: { targeted in
-            if targeted {
-                dropTargetedTabID = tab.id
-            } else if dropTargetedTabID == tab.id {
-                dropTargetedTabID = nil
-            }
-        }
-        .contextMenu {
-            tabContextMenu(tab)
-        }
     }
 
     @ViewBuilder
@@ -835,11 +1044,13 @@ public struct SidebarView: View {
 
 private struct FolderTreeView: View {
     @Bindable var store: BrowserStore
+    @Bindable var dragSession: SidebarDragSession
     let folder: TabFolder
     let depth: Int
     let fontSize: CGFloat
     let iconSize: CGFloat
     let uiScale: CGFloat
+    let sidebarWidth: CGFloat
     @Binding var hoveredTabID: UUID?
     @Binding var hoveredFolderID: UUID?
     let primaryText: Color
@@ -854,45 +1065,27 @@ private struct FolderTreeView: View {
         hoveredFolderID == folder.id
     }
 
+    private var isLifted: Bool {
+        dragSession.draggingFolderID == folder.id
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Image(systemName: folder.isExpanded ? "folder.fill" : "folder")
-                    .font(.system(size: max(12.5, (fontSize * 0.96).rounded())))
-                    .foregroundStyle(secondaryText)
-                    .frame(width: iconSize, height: iconSize)
-
-                Text(folder.name)
-                    .font(.system(size: fontSize, weight: .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(primaryText.opacity(0.88))
-
-                Spacer(minLength: 4)
-
-                if isHovered {
-                    Button {
-                        store.presentCommandBar(mode: .newTabInFolder(folder.id))
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: max(10, fontSize * 0.75), weight: .semibold))
-                            .foregroundStyle(secondaryText)
-                            .frame(width: 17, height: 17)
-                    }
-                    .buttonStyle(.plain)
-                    .help("New Tab in \(folder.name)")
+            ZStack {
+                if isLifted {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(surfaceFill.opacity(0.32))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                .foregroundStyle(primaryText.opacity(0.2))
+                        )
+                        .frame(height: max(28, fontSize + 12 * uiScale))
+                        .padding(.leading, CGFloat(depth * 14))
+                } else {
+                    folderRowBody(indent: depth)
                 }
             }
-            .padding(.leading, CGFloat(8 + depth * 14))
-            .padding(.trailing, 7)
-            .padding(.vertical, 6 * uiScale)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isDropTargeted ? Color.accentColor.opacity(0.28) : (isHovered ? surfaceFill.opacity(0.7) : .clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isDropTargeted ? Color.accentColor : .clear, lineWidth: 1.5)
-            )
             .contentShape(RoundedRectangle(cornerRadius: 8))
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.14)) {
@@ -902,33 +1095,24 @@ private struct FolderTreeView: View {
             .onHover { hovering in
                 hoveredFolderID = hovering ? folder.id : (hoveredFolderID == folder.id ? nil : hoveredFolderID)
             }
-            .draggable(SidebarDragItem.encodeFolder(folder.id)) {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: max(12.5, fontSize * 0.96)))
-                    Text(folder.name)
-                        .font(.system(size: fontSize, weight: .medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 8))
-            }
-            .dropDestination(for: String.self) { items, _ in
-                guard let raw = items.first, let item = SidebarDragItem.decode(raw) else { return false }
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    switch item {
-                    case .tab(let tabID):
-                        store.moveTabToPinned(tabID, folderID: folder.id, before: nil)
-                    case .folder(let sourceFolderID):
-                        if sourceFolderID != folder.id {
-                            store.reorderFolder(sourceFolderID, onto: folder.id)
-                        }
-                    }
-                }
-                return true
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
-            }
+            .onDrag({
+                dragSession.beginDraggingFolder(folder.id)
+                return NSItemProvider(object: folder.id.uuidString as NSString)
+            }, preview: {
+                folderRowBody(indent: 0)
+                    .frame(width: max(160, sidebarWidth - 20))
+                    .background(store.activeSpace.primaryColor.color.opacity(0.95), in: RoundedRectangle(cornerRadius: 8))
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            })
+            .onDrop(
+                of: [UTType.text],
+                delegate: FolderLiveDropDelegate(
+                    targetFolderID: folder.id,
+                    store: store,
+                    dragSession: dragSession,
+                    isTargeted: $isDropTargeted
+                )
+            )
             .contextMenu {
                 Button("New Tab in Folder…") {
                     store.presentCommandBar(mode: .newTabInFolder(folder.id))
@@ -950,7 +1134,7 @@ private struct FolderTreeView: View {
                 }
             }
 
-            if folder.isExpanded {
+            if folder.isExpanded && !isLifted {
                 let childTabs = store.activeSpace.tabs(inFolder: folder.id)
                 let childFolders = store.activeSpace.childFolders(of: folder.id)
 
@@ -967,11 +1151,13 @@ private struct FolderTreeView: View {
                     ForEach(childFolders) { sub in
                         FolderTreeView(
                             store: store,
+                            dragSession: dragSession,
                             folder: sub,
                             depth: depth + 1,
                             fontSize: fontSize,
                             iconSize: iconSize,
                             uiScale: uiScale,
+                            sidebarWidth: sidebarWidth,
                             hoveredTabID: $hoveredTabID,
                             hoveredFolderID: $hoveredFolderID,
                             primaryText: primaryText,
@@ -984,5 +1170,45 @@ private struct FolderTreeView: View {
                 }
             }
         }
+    }
+
+    private func folderRowBody(indent: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: folder.isExpanded ? "folder.fill" : "folder")
+                .font(.system(size: max(12.5, (fontSize * 0.96).rounded())))
+                .foregroundStyle(secondaryText)
+                .frame(width: iconSize, height: iconSize)
+
+            Text(folder.name)
+                .font(.system(size: fontSize, weight: .regular))
+                .lineLimit(1)
+                .foregroundStyle(primaryText.opacity(0.88))
+
+            Spacer(minLength: 4)
+
+            if isHovered {
+                Button {
+                    store.presentCommandBar(mode: .newTabInFolder(folder.id))
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: max(10, fontSize * 0.75), weight: .semibold))
+                        .foregroundStyle(secondaryText)
+                        .frame(width: 17, height: 17)
+                }
+                .buttonStyle(.plain)
+                .help("New Tab in \(folder.name)")
+            }
+        }
+        .padding(.leading, CGFloat(8 + indent * 14))
+        .padding(.trailing, 7)
+        .padding(.vertical, 6 * uiScale)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isDropTargeted ? Color.accentColor.opacity(0.28) : (isHovered ? surfaceFill.opacity(0.7) : .clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isDropTargeted ? Color.accentColor : .clear, lineWidth: 1.5)
+        )
     }
 }
