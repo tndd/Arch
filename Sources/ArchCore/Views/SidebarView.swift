@@ -263,8 +263,9 @@ public struct SidebarView: View {
         let colCount = max(2, min(4, appearance.favoriteColumns))
         let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
         let rawScale = CGFloat(appearance.uiScale)
-        let tileHeight = (colCount >= 4 ? 36.0 : (colCount == 3 ? 40.0 : 44.0)) * rawScale
-        let iconSize = (colCount >= 4 ? 15.0 : 17.0) * rawScale
+        // Matched to the previous 120% calibration so 100% preserves the exact favorite proportions
+        let tileHeight = (colCount >= 4 ? 42.0 : (colCount == 3 ? 46.0 : 52.0)) * rawScale
+        let iconSize = (colCount >= 4 ? 17.5 : (colCount == 3 ? 19.0 : 20.5)) * rawScale
 
         return LazyVGrid(columns: columns, spacing: 7) {
             ForEach(store.activeSpace.favoriteTabs) { tab in
