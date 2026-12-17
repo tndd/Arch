@@ -1230,7 +1230,7 @@ private struct FolderTreeView: View {
 
     private func folderRowBody(indent: Int) -> some View {
         HStack(spacing: 8) {
-            ArcFolderIconView(isOpen: folder.isExpanded, size: max(15, iconSize + 1))
+            ArcFolderIconView(isOpen: folder.isExpanded, size: max(18, iconSize + 4))
 
             if isInlineRenaming {
                 InlineRenameTextField(

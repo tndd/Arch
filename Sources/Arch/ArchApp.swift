@@ -9,6 +9,17 @@ final class ArchAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure SwiftPM-launched executable behaves like a foreground macOS GUI app
         NSApp.setActivationPolicy(.regular)
+        if let bundled = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: bundled) {
+            NSApp.applicationIconImage = icon
+        } else {
+            // Fallback when launched directly via `swift run` outside .app bundle
+            let localIcon = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/AppIcon.png")
+            if let icon = NSImage(contentsOf: localIcon) {
+                NSApp.applicationIconImage = icon
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 

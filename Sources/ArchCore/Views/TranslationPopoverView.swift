@@ -180,49 +180,12 @@ public struct TranslationPopoverView: View {
     }
 
     private func modernLanguageDropdown(label: String, selection: Binding<String>) -> some View {
-        let currentName = displayLabel(for: selection.wrappedValue)
-
-        return VStack(alignment: .leading, spacing: 7) {
-            Text(label)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.68))
-
-            Menu {
-                ForEach(TranslationLanguageOption.supportedTargets) { lang in
-                    Button {
-                        selection.wrappedValue = lang.code
-                    } label: {
-                        HStack {
-                            Text(displayLabel(for: lang.code))
-                            if selection.wrappedValue == lang.code {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack {
-                    Text(currentName)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.94))
-                    Spacer()
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
-                }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 9))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9)
-                        .stroke(Color.white.opacity(0.09), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 9))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-        }
+        LanguageDropdownRow(
+            label: label,
+            currentName: displayLabel(for: selection.wrappedValue),
+            selection: selection,
+            displayLabel: displayLabel
+        )
     }
 
     private func displayLabel(for code: String) -> String {
@@ -307,6 +270,66 @@ public struct TranslationPopoverView: View {
             selectedSource = match.code
         } else {
             selectedSource = (selectedTarget == "en") ? "ja" : "en"
+        }
+    }
+}
+
+private struct LanguageDropdownRow: View {
+    let label: String
+    let currentName: String
+    @Binding var selection: String
+    let displayLabel: (String) -> String
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(label)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.72))
+
+            Menu {
+                ForEach(TranslationLanguageOption.supportedTargets) { lang in
+                    Button {
+                        selection = lang.code
+                    } label: {
+                        HStack {
+                            Text(displayLabel(lang.code))
+                            if selection == lang.code {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(currentName)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.95))
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(isHovered ? 0.85 : 0.62))
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(
+                    Color.black.opacity(isHovered ? 0.30 : 0.22),
+                    in: RoundedRectangle(cornerRadius: 9)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(
+                            Color.white.opacity(isHovered ? 0.34 : 0.22),
+                            lineWidth: 1
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 9))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .onHover { isHovered = $0 }
         }
     }
 }
