@@ -9,7 +9,7 @@ public struct CompiledAdBlockRules: Sendable {
 }
 
 public enum AdBlockEngine {
-    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v3"
+    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v4"
 
     public static let defaultAdDomains: [String] = [
         // Global major ad networks
@@ -173,7 +173,8 @@ public enum AdBlockEngine {
     ]
 
     public static let youtubeCosmeticSelectors: [String] = [
-        "#player-ads",
+        // Note: intentionally do NOT hide `#player-ads` — YouTube checks its computed style
+        // as an anti-adblock honeypot (uBlock Origin explicitly whitelists `youtube.com#@##player-ads`).
         "#masthead-ad",
         "ytd-ad-slot-renderer",
         "ytd-in-feed-ad-layout-renderer",
@@ -188,6 +189,7 @@ public enum AdBlockEngine {
         "ytd-mealbar-promo-renderer",
         "ytd-enforcement-message-view-model",
         "tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)",
+        "#toast:has(> #text-container > yt-formatted-string#text.yt-notification-action-renderer)",
         ".ytp-ad-overlay-container",
         ".ytp-ad-message-container",
         ".ytp-ad-module",
@@ -414,15 +416,71 @@ public enum AdBlockEngine {
             }
 
             // =================================================================
-            // Layer 2 & 3: YouTube uBlock-style JSON Prune + Instant Ad Guard
+            // Layer 2 & 3: YouTube uBlock Origin 2026-parity Anti-Stall + JSON Prune + Instant Ad Guard
             // =================================================================
             const isYouTube = \(blockAdsBool) && (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be');
             if (isYouTube) {
-                const AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+                // Disguise wrapped builtins so YouTube integrity checks still see [native code]
+                const nativeToStringMap = new WeakMap();
+                const origFnToString = Function.prototype.toString;
+                function maskNative(fn, name) {
+                    nativeToStringMap.set(fn, `function ${name}() { [native code] }`);
+                    return fn;
+                }
+                try {
+                    const wrappedToString = function toString() {
+                        if (nativeToStringMap.has(this)) return nativeToStringMap.get(this);
+                        return origFnToString.apply(this, arguments);
+                    };
+                    nativeToStringMap.set(wrappedToString, 'function toString() { [native code] }');
+                    Function.prototype.toString = wrappedToString;
+                } catch (_) {}
+
+                // 1) Defuse YouTube's `onAbnormalityDetected` promise trap (uBO quick-fixes)
+                try {
+                    const origThen = Promise.prototype.then;
+                    const proxiedThen = new Proxy(origThen, {
+                        apply(target, thisArg, args) {
+                            const fn = args[0];
+                            if (typeof fn === 'function' && origFnToString.call(fn).includes('onAbnormalityDetected')) {
+                                args[0] = function() {};
+                            }
+                            return Reflect.apply(target, thisArg, args);
+                        }
+                    });
+                    maskNative(proxiedThen, 'then');
+                    Promise.prototype.then = proxiedThen;
+                } catch (_) {}
+
+                // 2) uBO `nano-stb` equivalent: collapse YouTube's artificial ~17s anti-adblock stall timer
+                try {
+                    const origSetTimeout = window.setTimeout;
+                    const boostedSetTimeout = maskNative(function setTimeout(fn, delay, ...rest) {
+                        if (typeof fn === 'function' && typeof delay === 'number' && delay >= 16500 && delay <= 17500) {
+                            try {
+                                const src = origFnToString.call(fn);
+                                if (src.includes('[native code]')) {
+                                    return origSetTimeout.call(this, fn, Math.max(1, Math.round(delay * 0.001)), ...rest);
+                                }
+                            } catch (_) {}
+                        }
+                        return origSetTimeout.call(this, fn, delay, ...rest);
+                    }, 'setTimeout');
+                    window.setTimeout = boostedSetTimeout;
+                } catch (_) {}
+
+                // 3) Deep JSON pruner covering ytInitialPlayerResponse, /player, /get_watch, /next, /playlist, /resolve_url
+                const AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'legacyImportant'];
 
                 function pruneYouTubeObject(obj) {
                     if (!obj || typeof obj !== 'object') return false;
                     let pruned = false;
+                    if (Array.isArray(obj)) {
+                        for (let i = 0; i < obj.length; i++) {
+                            if (pruneYouTubeObject(obj[i])) pruned = true;
+                        }
+                        return pruned;
+                    }
                     for (const key of AD_KEYS) {
                         if (Object.prototype.hasOwnProperty.call(obj, key)) {
                             const val = obj[key];
@@ -438,10 +496,9 @@ public enum AdBlockEngine {
                     if (obj.playerResponse && typeof obj.playerResponse === 'object') {
                         if (pruneYouTubeObject(obj.playerResponse)) pruned = true;
                     }
-                    if (Array.isArray(obj)) {
-                        for (let i = 0; i < obj.length; i++) {
-                            if (pruneYouTubeObject(obj[i])) pruned = true;
-                        }
+                    const prefetchPR = obj.endpoint?.watchEndpoint?.unserializedPrefetchData?.playerResponse;
+                    if (prefetchPR && typeof prefetchPR === 'object') {
+                        if (pruneYouTubeObject(prefetchPR)) pruned = true;
                     }
                     return pruned;
                 }
@@ -466,24 +523,148 @@ public enum AdBlockEngine {
                 // Intercept JSON.parse for YouTube player payloads
                 try {
                     const origParse = JSON.parse;
-                    JSON.parse = function(text, reviver) {
+                    JSON.parse = maskNative(function parse(text, reviver) {
                         const result = origParse.call(this, text, reviver);
-                        if (result && typeof result === 'object' && (result.adPlacements || result.playerAds || result.adSlots || result.playerResponse)) {
-                            if (pruneYouTubeObject(result)) reportBlocked(1);
+                        if (result && typeof result === 'object') {
+                            if (Array.isArray(result)
+                                || result.adPlacements
+                                || result.playerAds
+                                || result.adSlots
+                                || result.playerResponse
+                                || result.endpoint?.watchEndpoint?.unserializedPrefetchData?.playerResponse) {
+                                if (pruneYouTubeObject(result)) reportBlocked(1);
+                            }
                         }
                         return result;
-                    };
+                    }, 'parse');
                 } catch (_) {}
 
-                // Intercept fetch() for /youtubei/v1/player and /youtubei/v1/next
-                // (Let telemetry/canary requests pass untouched so YouTube does not trigger
-                // its artificial playback delay / "Experiencing interruptions?" anti-adblock stall.)
+                // 4) uBO outbound JSON.stringify & stall-recovery engine (bypasses "Experiencing interruptions?" dead buffer)
+                const YT_RECOVERY_MODES = location.href.startsWith('https://www.youtube.com/embed/')
+                    ? ['channel', 'eafg']
+                    : ['channel', 'oaeb', 'eafg'];
+                let recoveryQueue = YT_RECOVERY_MODES.slice();
+                let stallTriggered = false;
+                let baseClientUA = null;
+
+                function getBaseClientUA() {
+                    if (!baseClientUA && window.ytcfg?.data_?.INNERTUBE_CONTEXT?.client?.userAgent) {
+                        baseClientUA = window.ytcfg.data_.INNERTUBE_CONTEXT.client.userAgent;
+                    }
+                    return baseClientUA;
+                }
+
+                function setRecoveryTag(tag) {
+                    const origUA = getBaseClientUA();
+                    if (!origUA || !window.ytcfg?.data_?.INNERTUBE_CONTEXT?.client) return;
+                    if (tag) {
+                        const match = origUA.match(/Mozilla\\/5\\.0 \\([^)]+/);
+                        window.ytcfg.data_.INNERTUBE_CONTEXT.client.userAgent = match
+                            ? origUA.replace(match[0], match[0] + '; ' + tag)
+                            : origUA;
+                    } else {
+                        window.ytcfg.data_.INNERTUBE_CONTEXT.client.userAgent = origUA;
+                    }
+                }
+
+                function readPlayerSnapshot() {
+                    const player = document.getElementById('movie_player');
+                    return {
+                        player,
+                        response: player?.getPlayerResponse?.(),
+                        stats: player?.getStatsForNerds?.(),
+                        progress: player?.getProgressState?.(),
+                        isBuffering: player?.getPlayerStateObject?.()?.isBuffering
+                    };
+                }
+
+                function isStalledBuffer(isBuffering, stats, queue) {
+                    return Boolean(isBuffering && stats?.buffer_health_seconds === '0.00 s' && stats?.resolution === '0x0' && queue.length > 0);
+                }
+
+                function markStallIfNeeded() {
+                    const { player, response, stats, isBuffering } = readPlayerSnapshot();
+                    if (!stallTriggered && player && isStalledBuffer(isBuffering, stats, recoveryQueue)) {
+                        if (response?.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.includes?.('reloadxhr')) {
+                            recoveryQueue = recoveryQueue.slice(1);
+                        }
+                        stallTriggered = true;
+                        scheduleYouTubeAdCheck();
+                    }
+                }
+
+                // Patch outbound JSON.stringify for recovery clientScreen/params (exact uBO quick-fixes rules)
+                try {
+                    const origStringify = JSON.stringify;
+                    JSON.stringify = maskNative(function stringify(value, replacer, space) {
+                        if (value && typeof value === 'object') {
+                            try {
+                                const client = value.context?.client;
+                                const ua = client?.userAgent;
+                                if (typeof ua === 'string') {
+                                    if (value.createCommentParams) {
+                                        client.userAgent = ua.replace(/; (channel|oaeb|eafg|yaf4)\\b/, '');
+                                    } else if (value.attestationRequest) {
+                                        if (ua.includes('channel') && client.clientName === 'WEB') {
+                                            client.clientScreen = 'CHANNEL';
+                                        }
+                                        if (ua.includes('oaeb')) {
+                                            value.params = 'oAEBogYBLg';
+                                        } else if (ua.includes('eafg')) {
+                                            value.params = 'eAFgAQ';
+                                        }
+                                        if (/channel|oaeb|eafg|yaf4/.test(ua) && value.playbackContext?.contentPlaybackContext?.referer) {
+                                            value.playbackContext.contentPlaybackContext.referer =
+                                                value.playbackContext.contentPlaybackContext.referer.replace(/(?:#reloadxhr)?$/, '#reloadxhr');
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                        return origStringify.call(this, value, replacer, space);
+                    }, 'stringify');
+                } catch (_) {}
+
+                // Hook YouTube's snackbar ("Experiencing interruptions?") and stall byte signal
+                try {
+                    const origMapHas = Map.prototype.has;
+                    const proxiedMapHas = new Proxy(origMapHas, {
+                        apply(target, thisArg, args) {
+                            if (args?.[0] === 'onSnackbarMessage' && !stallTriggered) {
+                                markStallIfNeeded();
+                            }
+                            return Reflect.apply(target, thisArg, args);
+                        }
+                    });
+                    maskNative(proxiedMapHas, 'has');
+                    Map.prototype.has = proxiedMapHas;
+                } catch (_) {}
+
+                try {
+                    const origArrPush = Array.prototype.push;
+                    const proxiedArrPush = new Proxy(origArrPush, {
+                        apply(target, thisArg, args) {
+                            const item = args?.[0];
+                            if (item && typeof item === 'object' && item.constructor?.name === 'Uint8Array'
+                                && item.buffer?.byteLength === item.length
+                                && (item.length === 104 || item.length === 105)) {
+                                markStallIfNeeded();
+                            }
+                            return Reflect.apply(target, thisArg, args);
+                        }
+                    });
+                    maskNative(proxiedArrPush, 'push');
+                    Array.prototype.push = proxiedArrPush;
+                } catch (_) {}
+
+                // 5) Intercept fetch() AND XMLHttpRequest for /player, /get_watch, /next, /playlist, /resolve_url
+                const YT_JSON_URL_RE = /\\/youtubei\\/v1\\/(player|get_watch|next|navigation\\/resolve_url)|\\/playlist\\?|\\/watch\\?/;
                 try {
                     const origFetch = window.fetch;
-                    window.fetch = async function(...args) {
+                    window.fetch = maskNative(async function fetch(...args) {
                         const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
                         const response = await origFetch.apply(this, args);
-                        if (reqUrl.includes('/youtubei/v1/player') || reqUrl.includes('/youtubei/v1/next')) {
+                        if (YT_JSON_URL_RE.test(reqUrl)) {
                             try {
                                 const cloned = response.clone();
                                 const json = await cloned.json();
@@ -500,15 +681,124 @@ public enum AdBlockEngine {
                             } catch (_) {}
                         }
                         return response;
-                    };
+                    }, 'fetch');
                 } catch (_) {}
 
-                // Player DOM fallback: instant skip / fast-forward / mute during any residual ad
+                try {
+                    const origXHROpen = XMLHttpRequest.prototype.open;
+                    const origResponseTextGetter = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText')?.get;
+                    const origResponseGetter = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response')?.get;
+
+                    XMLHttpRequest.prototype.open = maskNative(function open(method, url, ...rest) {
+                        this._archYTUrl = typeof url === 'string' ? url : String(url || '');
+                        return origXHROpen.call(this, method, url, ...rest);
+                    }, 'open');
+
+                    if (origResponseTextGetter) {
+                        Object.defineProperty(XMLHttpRequest.prototype, 'responseText', {
+                            configurable: true,
+                            get() {
+                                const text = origResponseTextGetter.call(this);
+                                if (this._archYTUrl && YT_JSON_URL_RE.test(this._archYTUrl) && typeof text === 'string'
+                                    && (text.includes('"adPlacements"') || text.includes('"adSlots"'))) {
+                                    return text.replace(/"adPlacements"/g, '"no_ads"').replace(/"adSlots"/g, '"no_ads"');
+                                }
+                                return text;
+                            }
+                        });
+                    }
+                    if (origResponseGetter) {
+                        Object.defineProperty(XMLHttpRequest.prototype, 'response', {
+                            configurable: true,
+                            get() {
+                                const resp = origResponseGetter.call(this);
+                                if (this._archYTUrl && YT_JSON_URL_RE.test(this._archYTUrl)) {
+                                    if (typeof resp === 'string' && (resp.includes('"adPlacements"') || resp.includes('"adSlots"'))) {
+                                        return resp.replace(/"adPlacements"/g, '"no_ads"').replace(/"adSlots"/g, '"no_ads"');
+                                    }
+                                    if (resp && typeof resp === 'object') {
+                                        pruneYouTubeObject(resp);
+                                    }
+                                }
+                                return resp;
+                            }
+                        });
+                    }
+                } catch (_) {}
+
+                // Prevent hidden-iframe clean-fetch bypass (uBO trusted-prevent-dom-bypass)
+                try {
+                    const origAppendChild = Node.prototype.appendChild;
+                    Node.prototype.appendChild = maskNative(function appendChild(node) {
+                        const result = origAppendChild.call(this, node);
+                        if (node && node.tagName === 'IFRAME') {
+                            try {
+                                const cw = node.contentWindow;
+                                if (cw && cw.fetch && cw.fetch !== window.fetch) {
+                                    cw.fetch = window.fetch;
+                                }
+                            } catch (_) {}
+                        }
+                        return result;
+                    }, 'appendChild');
+                } catch (_) {}
+
+                // Player DOM fallback: stall recovery + SSAP skip + instant mute/seek/skip during any residual ad
                 let savedMuted = null;
                 let savedRate = null;
                 let handlingAd = false;
 
+                function runStallRecoveryAndSSAP() {
+                    if (document.getElementById('masthead')?.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO') return;
+                    const { player, response, stats, progress, isBuffering } = readPlayerSnapshot();
+                    if (!player || (!location.href.includes('/watch?') && !location.href.includes('/embed/'))) {
+                        recoveryQueue = YT_RECOVERY_MODES.slice();
+                        return;
+                    }
+                    const hasPlayableTime = (progress && progress.duration > 0 && (progress.loaded < progress.duration || progress.duration - progress.current > 1))
+                        || response?.videoDetails?.isLive;
+                    if (!hasPlayableTime && !isBuffering) return;
+
+                    // Server-Side Ad Placement (SSAP) instant seek
+                    if (stats?.debug_info?.startsWith?.('SSAP, AD')) {
+                        if (progress && progress.duration > 0) {
+                            try { player.seekTo?.(progress.duration); } catch (_) {}
+                            reportBlocked(1);
+                        }
+                        return;
+                    }
+
+                    const videoId = response?.videoDetails?.videoId;
+                    if (!videoId) return;
+                    const params = new URLSearchParams(location.search);
+                    const startSec = response?.playerConfig?.playbackStartConfig?.startSeconds || parseInt(params.get('t') || '0', 10) || 0;
+                    const errScreen = response?.playabilityStatus?.errorScreen;
+                    const errRuns = JSON.stringify(errScreen?.playerErrorMessageRenderer?.subreason?.runs
+                        || errScreen?.playerInterstitialRenderer?.content?.interstitialViewModel?.description?.commandRuns || '');
+
+                    if (response?.playabilityStatus?.status === 'UNPLAYABLE'
+                        && !errScreen?.playerErrorMessageRenderer?.playerCaptchaViewModel
+                        && errRuns.includes('3037019')) {
+                        recoveryQueue = recoveryQueue.slice(1);
+                        setRecoveryTag(recoveryQueue.length > 0 ? recoveryQueue[0] : '');
+                        stallTriggered = false;
+                        try { player.loadVideoById?.(videoId, startSec); } catch (_) {}
+                        return;
+                    }
+
+                    if (recoveryQueue.length === 0) {
+                        stallTriggered = false;
+                        setRecoveryTag('');
+                    } else if (isStalledBuffer(isBuffering, stats, recoveryQueue) && stallTriggered) {
+                        setRecoveryTag(recoveryQueue[0]);
+                        stallTriggered = false;
+                        try { player.loadVideoById?.(videoId, startSec); } catch (_) {}
+                    }
+                }
+
                 function handleYouTubePlayerAd() {
+                    runStallRecoveryAndSSAP();
+
                     const player = document.querySelector('#movie_player, .html5-video-player');
                     if (!player) return;
 
@@ -592,19 +882,20 @@ public enum AdBlockEngine {
                     }
                 }
 
-                // Inject YouTube-specific CSS immediately to prevent flash of ad cards/banners
+                // Inject YouTube-specific CSS immediately (without hiding #player-ads honeypot!)
                 function injectYouTubeCSS() {
                     const id = 'arch-yt-adblock-css';
                     if (document.getElementById(id)) return;
                     const style = document.createElement('style');
                     style.id = id;
                     style.textContent = `
-                        #player-ads, #masthead-ad, ytd-ad-slot-renderer,
+                        #masthead-ad, ytd-ad-slot-renderer,
                         ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer,
                         ytd-promoted-sparkles-web-renderer, ytd-promoted-video-renderer,
                         ytd-display-ad-renderer, ytd-action-companion-ad-renderer,
                         ytd-companion-slot-renderer, ytd-statement-banner-renderer,
                         ytd-mealbar-promo-renderer, ytd-enforcement-message-view-model,
+                        #toast:has(> #text-container > yt-formatted-string#text.yt-notification-action-renderer),
                         .ytp-ad-overlay-container, .ytp-ad-message-container,
                         .ytp-ad-text-overlay, .ytp-ad-player-overlay-instream-info {
                             display: none !important;

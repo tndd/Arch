@@ -57,6 +57,7 @@ struct ArchCheck {
         check("AdBlock script includes YouTube json-prune & instant skip", ytScript.contains("adPlacements") && ytScript.contains("ytp-skip-ad-button"))
         check("YouTube AdBlocker avoids idle 120ms polling and uses MutationObserver", !ytScript.contains("setInterval(handleYouTubePlayerAd, 120)") && ytScript.contains("MutationObserver") && ytScript.contains("visibilitychange"))
         check("AdBlock avoids tripping YouTube anti-adblock network canaries", !compiled.contentRuleListJSON.contains("ctier=L") && !compiled.contentRuleListJSON.contains("log_event") && compiled.contentRuleListJSON.contains("*youtube.com"))
+        check("YouTube AdBlocker avoids #player-ads honeypot and includes uBO anti-stall hooks", !compiled.contentRuleListJSON.contains("#player-ads") && ytScript.contains("onAbnormalityDetected") && ytScript.contains("onSnackbarMessage") && ytScript.contains("get_watch"))
 
         // 4. Dark Mode CSS & Per-Site Overrides
         var darkSettings = DarkModeSettings()
