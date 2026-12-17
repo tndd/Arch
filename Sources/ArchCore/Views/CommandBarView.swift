@@ -117,6 +117,9 @@ public struct CommandBarView: View {
             .action(id: "clear-today", title: "Clear Today Tabs (⌘⇧K)", icon: "sparkles") {
                 store.clearTodayTabs()
             },
+            .action(id: "sleep-background", title: "Sleep Background Tabs (Free Memory)", icon: "leaf.fill") {
+                store.sleepAllBackgroundTabs()
+            },
             .action(id: "new-space", title: "Create New Space (⌘⇧N)", icon: "plus.square.on.square") {
                 store.editingSpaceID = nil
                 store.isSpaceEditorPresented = true

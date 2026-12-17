@@ -269,3 +269,29 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct PowerSettings: Codable, Equatable, Sendable {
+    /// Automatically unload WKWebViews of background tabs that have been idle past `idleSleepMinutes`.
+    public var autoSleepIdleTabs: Bool
+    /// Minutes of inactivity before a background tab's WebView is put to sleep (default 20 min).
+    public var idleSleepMinutes: Int
+    /// Suspend HTML5 media playback when switching away from a tab (off by default so background music keeps playing).
+    public var pauseMediaInBackgroundTabs: Bool
+    /// Immediately sleep background tabs belonging to hidden Spaces when switching Spaces.
+    public var sleepHiddenSpacesOnSwitch: Bool
+
+    public static let idleMinuteOptions: [Int] = [5, 10, 15, 20, 30, 60]
+
+    public init(
+        autoSleepIdleTabs: Bool = true,
+        idleSleepMinutes: Int = 20,
+        pauseMediaInBackgroundTabs: Bool = false,
+        sleepHiddenSpacesOnSwitch: Bool = false
+    ) {
+        self.autoSleepIdleTabs = autoSleepIdleTabs
+        self.idleSleepMinutes = idleSleepMinutes
+        self.pauseMediaInBackgroundTabs = pauseMediaInBackgroundTabs
+        self.sleepHiddenSpacesOnSwitch = sleepHiddenSpacesOnSwitch
+    }
+}
+
+

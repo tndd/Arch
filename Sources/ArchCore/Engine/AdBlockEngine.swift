@@ -601,18 +601,78 @@ public enum AdBlockEngine {
                     (document.head || document.documentElement)?.appendChild(style);
                 }
 
-                if (document.readyState === 'loading') {
-                    document.addEventListener('DOMContentLoaded', () => {
-                        injectYouTubeCSS();
+                // Energy-efficient event-driven YouTube ad watcher (zero idle polling!)
+                let adCheckScheduled = { pending: false };
+                function scheduleYouTubeAdCheck() {
+                    if (document.hidden || adCheckScheduled.pending) return;
+                    adCheckScheduled.pending = true;
+                    requestAnimationFrame(() => {
+                        adCheckScheduled.pending = false;
                         handleYouTubePlayerAd();
-                    }, { once: true });
-                } else {
-                    injectYouTubeCSS();
-                    handleYouTubePlayerAd();
+                    });
                 }
 
-                // High-frequency lightweight poll while on YouTube so ads never survive >120ms
-                setInterval(handleYouTubePlayerAd, 120);
+                let activeAdBurstTimer = null;
+                function syncAdBurstTimer() {
+                    const player = document.querySelector('#movie_player, .html5-video-player');
+                    const isAdNow = !document.hidden && player && (
+                        player.classList.contains('ad-showing')
+                        || player.classList.contains('ad-interrupting')
+                    );
+                    if (isAdNow && !activeAdBurstTimer) {
+                        activeAdBurstTimer = setInterval(() => {
+                            if (document.hidden) {
+                                clearInterval(activeAdBurstTimer);
+                                activeAdBurstTimer = null;
+                                return;
+                            }
+                            handleYouTubePlayerAd();
+                            const p = document.querySelector('#movie_player, .html5-video-player');
+                            if (!p || (!p.classList.contains('ad-showing') && !p.classList.contains('ad-interrupting'))) {
+                                clearInterval(activeAdBurstTimer);
+                                activeAdBurstTimer = null;
+                            }
+                        }, 150);
+                    } else if (!isAdNow && activeAdBurstTimer) {
+                        clearInterval(activeAdBurstTimer);
+                        activeAdBurstTimer = null;
+                    }
+                }
+
+                function attachYouTubeObserver() {
+                    injectYouTubeCSS();
+                    handleYouTubePlayerAd();
+                    syncAdBurstTimer();
+
+                    const ytObserver = new MutationObserver(() => {
+                        scheduleYouTubeAdCheck();
+                        syncAdBurstTimer();
+                    });
+
+                    const player = document.querySelector('#movie_player, .html5-video-player');
+                    if (player) {
+                        ytObserver.observe(player, { attributes: true, attributeFilter: ['class'], childList: true });
+                    } else if (document.documentElement) {
+                        ytObserver.observe(document.documentElement, { childList: true, subtree: true });
+                    }
+
+                    document.addEventListener('yt-navigate-finish', () => {
+                        scheduleYouTubeAdCheck();
+                        syncAdBurstTimer();
+                    }, { passive: true });
+                    document.addEventListener('visibilitychange', () => {
+                        if (!document.hidden) {
+                            scheduleYouTubeAdCheck();
+                        }
+                        syncAdBurstTimer();
+                    }, { passive: true });
+                }
+
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', attachYouTubeObserver, { once: true });
+                } else {
+                    attachYouTubeObserver();
+                }
             }
 
             // =================================================================

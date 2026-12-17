@@ -14,6 +14,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     public var darkModeSettings: DarkModeSettings
     public var appearanceSettings: AppearanceSettings
     public var translationSettings: TranslationSettings
+    public var powerSettings: PowerSettings
     public var siteZoomLevels: [String: Double]
 
     public init(
@@ -25,6 +26,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         darkModeSettings: DarkModeSettings,
         appearanceSettings: AppearanceSettings = AppearanceSettings(),
         translationSettings: TranslationSettings = TranslationSettings(),
+        powerSettings: PowerSettings = PowerSettings(),
         siteZoomLevels: [String: Double] = [:]
     ) {
         self.spaces = spaces
@@ -35,11 +37,12 @@ public struct PersistedBrowserState: Codable, Sendable {
         self.darkModeSettings = darkModeSettings
         self.appearanceSettings = appearanceSettings
         self.translationSettings = translationSettings
+        self.powerSettings = powerSettings
         self.siteZoomLevels = siteZoomLevels
     }
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, siteZoomLevels
+        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, powerSettings, siteZoomLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -54,6 +57,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         appearanceSettings = decodedAppearance
         translationSettings = try c.decodeIfPresent(TranslationSettings.self, forKey: .translationSettings)
             ?? TranslationSettings(targetLanguage: decodedAppearance.translationTargetLanguage)
+        powerSettings = try c.decodeIfPresent(PowerSettings.self, forKey: .powerSettings) ?? PowerSettings()
         siteZoomLevels = try c.decodeIfPresent([String: Double].self, forKey: .siteZoomLevels) ?? [:]
     }
 }
@@ -97,6 +101,7 @@ public final class BrowserStore {
     public var darkModeSettings: DarkModeSettings
     public var appearanceSettings: AppearanceSettings
     public var translationSettings: TranslationSettings
+    public var powerSettings: PowerSettings
     public var siteZoomLevels: [String: Double]
     public var compiledRuleCount: Int = 0
     public var toastMessage: String?
@@ -156,6 +161,7 @@ public final class BrowserStore {
             self.darkModeSettings = loaded.darkModeSettings
             self.appearanceSettings = loaded.appearanceSettings
             self.translationSettings = loaded.translationSettings
+            self.powerSettings = loaded.powerSettings
             self.siteZoomLevels = loaded.siteZoomLevels
         } else {
             let defaults = Self.makeDefaultSpaces()
@@ -168,6 +174,7 @@ public final class BrowserStore {
             self.darkModeSettings = DarkModeSettings()
             self.appearanceSettings = AppearanceSettings()
             self.translationSettings = TranslationSettings()
+            self.powerSettings = PowerSettings()
             self.siteZoomLevels = [:]
         }
 
@@ -179,6 +186,7 @@ public final class BrowserStore {
             Task { @MainActor [weak self] in
                 await self?.recompileAdBlocker(reloadActive: false)
             }
+            startIdleSleepMonitor()
         }
     }
 
@@ -454,11 +462,22 @@ public final class BrowserStore {
     public func selectTab(_ tabID: UUID, inSpaceID: UUID? = nil) {
         let targetID = inSpaceID ?? activeSpaceID
         guard let sIdx = spaces.firstIndex(where: { $0.id == targetID }) else { return }
+        let previousActiveTabID = activeTab?.id
+        let now = Date()
+
+        if let previousActiveTabID, previousActiveTabID != tabID {
+            touchLastAccessed(tabID: previousActiveTabID, at: now)
+            if powerSettings.pauseMediaInBackgroundTabs {
+                managedTabs[previousActiveTabID]?.setMediaPlaybackSuspended(true)
+            }
+        }
+
         activeSpaceID = targetID
         spaces[sIdx].activeTabID = tabID
         if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
-            spaces[sIdx].tabs[tIdx].lastAccessedAt = Date()
+            spaces[sIdx].tabs[tIdx].lastAccessedAt = now
         }
+        managedTabs[tabID]?.setMediaPlaybackSuspended(false)
         scheduleSave()
     }
 
@@ -904,11 +923,35 @@ public final class BrowserStore {
 
     public func selectSpace(_ spaceID: UUID) {
         guard let idx = spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        let previousSpaceID = activeSpaceID
+        let previousActiveTabID = activeTab?.id
+        let now = Date()
+
+        if let previousActiveTabID {
+            touchLastAccessed(tabID: previousActiveTabID, at: now)
+        }
+
         if spaces[idx].isArchived {
             spaces[idx].isArchived = false
             spaces[idx].archivedAt = nil
         }
         activeSpaceID = spaceID
+
+        let newActiveTabID = activeTab?.id
+        if let newActiveTabID {
+            touchLastAccessed(tabID: newActiveTabID, at: now)
+            managedTabs[newActiveTabID]?.setMediaPlaybackSuspended(false)
+        }
+
+        if previousSpaceID != spaceID {
+            if powerSettings.sleepHiddenSpacesOnSwitch {
+                sleepTabs(inSpaceID: previousSpaceID, preservingTabID: newActiveTabID)
+            } else if powerSettings.pauseMediaInBackgroundTabs,
+                      let previousActiveTabID,
+                      previousActiveTabID != newActiveTabID {
+                managedTabs[previousActiveTabID]?.setMediaPlaybackSuspended(true)
+            }
+        }
         scheduleSave()
     }
 
@@ -1524,6 +1567,106 @@ public final class BrowserStore {
         showToast("Reset appearance to defaults")
     }
 
+    // MARK: - Power & Memory Management (Public WebKit APIs)
+
+    public var backgroundLoadedTabCount: Int {
+        let currentID = activeTab?.id
+        return loadedTabIDs.filter { $0 != currentID }.count
+    }
+
+    public func updatePowerSettings(_ mutate: (inout PowerSettings) -> Void) {
+        let previousPauseMedia = powerSettings.pauseMediaInBackgroundTabs
+        mutate(&powerSettings)
+        scheduleSave()
+
+        if previousPauseMedia != powerSettings.pauseMediaInBackgroundTabs {
+            let currentID = activeTab?.id
+            for (tabID, managed) in managedTabs {
+                if tabID == currentID {
+                    managed.setMediaPlaybackSuspended(false)
+                } else {
+                    managed.setMediaPlaybackSuspended(powerSettings.pauseMediaInBackgroundTabs)
+                }
+            }
+        }
+    }
+
+    /// Unloads every loaded background WebView except the currently active tab.
+    @discardableResult
+    public func sleepAllBackgroundTabs() -> Int {
+        let currentID = activeTab?.id
+        let targets = loadedTabIDs.filter { $0 != currentID }
+        for tabID in targets {
+            unloadWebView(for: tabID)
+        }
+        if targets.isEmpty {
+            showToast("No background tabs in memory")
+        } else {
+            showToast("Put \(targets.count) background tab\(targets.count == 1 ? "" : "s") to sleep")
+        }
+        return targets.count
+    }
+
+    /// Unloads background tabs that have been idle longer than `powerSettings.idleSleepMinutes`.
+    /// When `respectPlayingMedia` is true and background media suspension is off, tabs actively playing audio/video are kept awake.
+    @discardableResult
+    public func sleepIdleBackgroundTabs(now: Date = Date(), respectPlayingMedia: Bool = true) async -> Int {
+        let threshold = TimeInterval(max(1, powerSettings.idleSleepMinutes) * 60)
+        let currentID = activeTab?.id
+
+        var candidates: [UUID] = []
+        for space in spaces {
+            for tab in space.tabs {
+                guard tab.id != currentID, loadedTabIDs.contains(tab.id) else { continue }
+                if now.timeIntervalSince(tab.lastAccessedAt) >= threshold {
+                    candidates.append(tab.id)
+                }
+            }
+        }
+
+        var sleptCount = 0
+        for tabID in candidates {
+            if respectPlayingMedia && !powerSettings.pauseMediaInBackgroundTabs,
+               let managed = managedTabs[tabID],
+               await managed.isMediaPlaying() {
+                continue
+            }
+            // Re-check active tab after async suspension point
+            guard activeTab?.id != tabID, loadedTabIDs.contains(tabID) else { continue }
+            unloadWebView(for: tabID)
+            sleptCount += 1
+        }
+        return sleptCount
+    }
+
+    private func sleepTabs(inSpaceID spaceID: UUID, preservingTabID: UUID?) {
+        guard let space = spaces.first(where: { $0.id == spaceID }) else { return }
+        for tab in space.tabs where tab.id != preservingTabID && loadedTabIDs.contains(tab.id) {
+            unloadWebView(for: tab.id)
+        }
+    }
+
+    private func touchLastAccessed(tabID: UUID, at date: Date) {
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                spaces[sIdx].tabs[tIdx].lastAccessedAt = date
+                return
+            }
+        }
+    }
+
+    private func startIdleSleepMonitor() {
+        Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard let self else { break }
+                if self.powerSettings.autoSleepIdleTabs {
+                    _ = await self.sleepIdleBackgroundTabs()
+                }
+            }
+        }
+    }
+
     // MARK: - Persistence
 
     private func scheduleSave() {
@@ -1537,6 +1680,7 @@ public final class BrowserStore {
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,
             translationSettings: translationSettings,
+            powerSettings: powerSettings,
             siteZoomLevels: siteZoomLevels
         )
         let url = stateFileURL
@@ -1557,6 +1701,7 @@ public final class BrowserStore {
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,
             translationSettings: translationSettings,
+            powerSettings: powerSettings,
             siteZoomLevels: siteZoomLevels
         )
         Self.saveState(snapshot, to: stateFileURL)

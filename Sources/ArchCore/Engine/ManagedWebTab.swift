@@ -254,6 +254,20 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
+    /// Public WebKit power-saving helper: suspends or resumes media playback when tab visibility changes.
+    public func setMediaPlaybackSuspended(_ suspended: Bool) {
+        webView.setAllMediaPlaybackSuspended(suspended, completionHandler: nil)
+    }
+
+    /// Queries WebKit's public media playback state so auto-sleep avoids interrupting background audio/video.
+    public func isMediaPlaying() async -> Bool {
+        await withCheckedContinuation { continuation in
+            webView.requestMediaPlaybackState { state in
+                continuation.resume(returning: state == .playing)
+            }
+        }
+    }
+
     private func setupObservations() {
         observations = [
             webView.observe(\.title, options: [.new]) { [weak self] _, _ in

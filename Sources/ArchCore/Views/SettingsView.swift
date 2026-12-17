@@ -19,6 +19,11 @@ public struct SettingsView: View {
                     Label("Translation", systemImage: "translate")
                 }
 
+            powerTab
+                .tabItem {
+                    Label("Power", systemImage: "leaf.fill")
+                }
+
             ScrollView {
                 AdBlockPopoverView(store: store)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -211,6 +216,70 @@ public struct SettingsView: View {
                             .foregroundStyle(.red)
                         }
                     }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.vertical, 4)
+    }
+
+    private var powerTab: some View {
+        Form {
+            Section("Battery & Background Tabs") {
+                Toggle("Auto-Sleep Idle Background Tabs", isOn: Binding(
+                    get: { store.powerSettings.autoSleepIdleTabs },
+                    set: { enabled in store.updatePowerSettings { $0.autoSleepIdleTabs = enabled } }
+                ))
+
+                if store.powerSettings.autoSleepIdleTabs {
+                    Picker("Sleep After Inactivity", selection: Binding(
+                        get: { store.powerSettings.idleSleepMinutes },
+                        set: { mins in store.updatePowerSettings { $0.idleSleepMinutes = mins } }
+                    )) {
+                        ForEach(PowerSettings.idleMinuteOptions, id: \.self) { mins in
+                            Text("\(mins) minutes").tag(mins)
+                        }
+                    }
+                }
+
+                Toggle("Suspend Media in Background Tabs", isOn: Binding(
+                    get: { store.powerSettings.pauseMediaInBackgroundTabs },
+                    set: { enabled in store.updatePowerSettings { $0.pauseMediaInBackgroundTabs = enabled } }
+                ))
+
+                Toggle("Unload Tabs When Switching Spaces", isOn: Binding(
+                    get: { store.powerSettings.sleepHiddenSpacesOnSwitch },
+                    set: { enabled in store.updatePowerSettings { $0.sleepHiddenSpacesOnSwitch = enabled } }
+                ))
+
+                Text("Leave \"Suspend Media\" off to keep YouTube or music playing in background tabs; active audio tabs are also skipped by Auto-Sleep.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Active Memory Footprint") {
+                HStack {
+                    Text("WebViews Loaded in Memory")
+                    Spacer()
+                    Text("\(store.loadedTabIDs.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("Background Tabs Eligible to Sleep")
+                    Spacer()
+                    Text("\(store.backgroundLoadedTabCount)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Sleep Background Tabs Now") {
+                        store.sleepAllBackgroundTabs()
+                    }
+                    .disabled(store.backgroundLoadedTabCount == 0)
                 }
             }
         }

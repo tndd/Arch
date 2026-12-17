@@ -55,6 +55,7 @@ struct ArchCheck {
 
         let ytScript = AdBlockEngine.cosmeticUserScriptSource(settings: adSettings, compiled: compiled)
         check("AdBlock script includes YouTube json-prune & instant skip", ytScript.contains("adPlacements") && ytScript.contains("ytp-skip-ad-button"))
+        check("YouTube AdBlocker avoids idle 120ms polling and uses MutationObserver", !ytScript.contains("setInterval(handleYouTubePlayerAd, 120)") && ytScript.contains("MutationObserver") && ytScript.contains("visibilitychange"))
 
         // 4. Dark Mode CSS & Per-Site Overrides
         var darkSettings = DarkModeSettings()
@@ -281,6 +282,48 @@ struct ArchCheck {
                 && trSettings.effectiveBehavior(forHost: "github.com") == .off
                 && trSettings.effectiveBehavior(forHost: "example.com") == .prompt
         )
+
+        // 11. PowerSettings persistence & idle background tab auto-sleep
+        let powerOK = await Task { @MainActor () async -> Bool in
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-power-\(UUID().uuidString)", isDirectory: true)
+            let tempURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            store.updatePowerSettings {
+                $0.autoSleepIdleTabs = true
+                $0.idleSleepMinutes = 10
+                $0.pauseMediaInBackgroundTabs = true
+                $0.sleepHiddenSpacesOnSwitch = true
+            }
+
+            let tab1 = store.openTab(url: URL(string: "https://example.com")!)
+            _ = store.ensureManagedTab(for: tab1, in: store.activeSpace)
+            let tab2 = store.openTab(url: URL(string: "https://swift.org")!)
+            _ = store.ensureManagedTab(for: tab2, in: store.activeSpace)
+            store.selectTab(tab2.id)
+
+            // Backdate tab1 so it exceeds the 10-minute idle threshold while tab2 stays active
+            let sIdx = store.activeSpaceIndex
+            if let t1Idx = store.spaces[sIdx].tabs.firstIndex(where: { $0.id == tab1.id }) {
+                store.spaces[sIdx].tabs[t1Idx].lastAccessedAt = Date().addingTimeInterval(-15 * 60)
+            }
+
+            let slept = await store.sleepIdleBackgroundTabs(now: Date(), respectPlayingMedia: false)
+            let tab1Slept = !store.isTabLoaded(tab1.id)
+            let tab2Kept = store.isTabLoaded(tab2.id)
+
+            store.saveImmediately()
+            let reloaded = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            return slept == 1
+                && tab1Slept
+                && tab2Kept
+                && reloaded.powerSettings.idleSleepMinutes == 10
+                && reloaded.powerSettings.pauseMediaInBackgroundTabs == true
+                && reloaded.powerSettings.sleepHiddenSpacesOnSwitch == true
+        }.value
+        check("PowerSettings persists and auto-sleeps idle background tabs without affecting active tab", powerOK)
 
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
