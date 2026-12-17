@@ -1,0 +1,1064 @@
+import AppKit
+import Foundation
+import Observation
+@preconcurrency import WebKit
+
+public struct PersistedBrowserState: Codable, Sendable {
+    public var spaces: [Space]
+    public var activeSpaceID: UUID?
+    public var isSidebarVisible: Bool
+    public var adBlockSettings: AdBlockSettings
+    public var darkModeSettings: DarkModeSettings
+    public var appearanceSettings: AppearanceSettings
+    public var siteZoomLevels: [String: Double]
+
+    public init(
+        spaces: [Space],
+        activeSpaceID: UUID?,
+        isSidebarVisible: Bool,
+        adBlockSettings: AdBlockSettings,
+        darkModeSettings: DarkModeSettings,
+        appearanceSettings: AppearanceSettings = AppearanceSettings(),
+        siteZoomLevels: [String: Double] = [:]
+    ) {
+        self.spaces = spaces
+        self.activeSpaceID = activeSpaceID
+        self.isSidebarVisible = isSidebarVisible
+        self.adBlockSettings = adBlockSettings
+        self.darkModeSettings = darkModeSettings
+        self.appearanceSettings = appearanceSettings
+        self.siteZoomLevels = siteZoomLevels
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case spaces, activeSpaceID, isSidebarVisible, adBlockSettings, darkModeSettings, appearanceSettings, siteZoomLevels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        spaces = try c.decode([Space].self, forKey: .spaces)
+        activeSpaceID = try c.decodeIfPresent(UUID.self, forKey: .activeSpaceID)
+        isSidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .isSidebarVisible) ?? true
+        adBlockSettings = try c.decodeIfPresent(AdBlockSettings.self, forKey: .adBlockSettings) ?? AdBlockSettings()
+        darkModeSettings = try c.decodeIfPresent(DarkModeSettings.self, forKey: .darkModeSettings) ?? DarkModeSettings()
+        appearanceSettings = try c.decodeIfPresent(AppearanceSettings.self, forKey: .appearanceSettings) ?? AppearanceSettings()
+        siteZoomLevels = try c.decodeIfPresent([String: Double].self, forKey: .siteZoomLevels) ?? [:]
+    }
+}
+
+public enum CommandBarMode: Equatable, Sendable {
+    case newTab
+    case editCurrentURL
+    case newTabInFolder(UUID)
+}
+
+@MainActor
+@Observable
+public final class BrowserStore {
+    public var spaces: [Space]
+    public var activeSpaceID: UUID
+    public var isSidebarVisible: Bool = true
+    public var sidebarWidth: CGFloat = 224
+
+    public var isCommandBarPresented: Bool = false
+    public var commandBarMode: CommandBarMode = .newTab
+    public var isSpaceEditorPresented: Bool = false
+    public var editingSpaceID: UUID?
+
+    public var isFolderEditorPresented: Bool = false
+    public var editingFolderID: UUID?
+    public var newFolderParentID: UUID?
+
+    public var isHistoryDrawerPresented: Bool = false
+    public var history: [HistoryEntry] = []
+
+    public var adBlockSettings: AdBlockSettings
+    public var darkModeSettings: DarkModeSettings
+    public var appearanceSettings: AppearanceSettings
+    public var siteZoomLevels: [String: Double]
+    public var compiledRuleCount: Int = 0
+    public var toastMessage: String?
+    public var dismissedDRMDomains: Set<String> = []
+
+    /// Tracks which tab IDs currently have live WKWebViews in memory (for Arc-style pinned tab sleep indicator).
+    public var loadedTabIDs: Set<UUID> = []
+
+    @ObservationIgnored
+    private var managedTabs: [UUID: ManagedWebTab] = [:]
+    @ObservationIgnored
+    private var compiledContentRuleList: WKContentRuleList?
+    @ObservationIgnored
+    private var compiledAdBlockRules: CompiledAdBlockRules
+    @ObservationIgnored
+    private let stateFileURL: URL
+    @ObservationIgnored
+    private let historyFileURL: URL
+    @ObservationIgnored
+    private var saveWorkItem: DispatchWorkItem?
+    @ObservationIgnored
+    private var historySaveWorkItem: DispatchWorkItem?
+    @ObservationIgnored
+    private var toastWorkItem: DispatchWorkItem?
+
+    public init(stateFileURL: URL? = nil, enableWebKitCompilation: Bool = true) {
+        let resolvedURL = stateFileURL ?? Self.defaultStateFileURL()
+        self.stateFileURL = resolvedURL
+        self.historyFileURL = resolvedURL.deletingLastPathComponent().appendingPathComponent("history.json")
+        self.history = Self.loadHistory(from: self.historyFileURL)
+
+        let initialAdBlock: AdBlockSettings
+        if let loaded = Self.loadState(from: resolvedURL), !loaded.spaces.isEmpty {
+            self.spaces = loaded.spaces
+            self.activeSpaceID = loaded.activeSpaceID ?? loaded.spaces[0].id
+            self.isSidebarVisible = loaded.isSidebarVisible
+            initialAdBlock = loaded.adBlockSettings
+            self.adBlockSettings = initialAdBlock
+            self.darkModeSettings = loaded.darkModeSettings
+            self.appearanceSettings = loaded.appearanceSettings
+            self.siteZoomLevels = loaded.siteZoomLevels
+        } else {
+            let defaults = Self.makeDefaultSpaces()
+            self.spaces = defaults
+            self.activeSpaceID = defaults[0].id
+            self.isSidebarVisible = true
+            initialAdBlock = AdBlockSettings()
+            self.adBlockSettings = initialAdBlock
+            self.darkModeSettings = DarkModeSettings()
+            self.appearanceSettings = AppearanceSettings()
+            self.siteZoomLevels = [:]
+        }
+
+        let initialCompiled = AdBlockEngine.buildRules(from: initialAdBlock)
+        self.compiledAdBlockRules = initialCompiled
+        self.compiledRuleCount = initialCompiled.ruleCount
+
+        if enableWebKitCompilation {
+            Task { @MainActor [weak self] in
+                await self?.recompileAdBlocker(reloadActive: false)
+            }
+        }
+    }
+
+    // MARK: - Computed Properties
+
+    public var activeSpaceIndex: Int {
+        spaces.firstIndex(where: { $0.id == activeSpaceID }) ?? 0
+    }
+
+    public var activeSpace: Space {
+        get { spaces[activeSpaceIndex] }
+        set { spaces[activeSpaceIndex] = newValue }
+    }
+
+    public var activeTab: BrowserTab? {
+        guard let activeTabID = activeSpace.activeTabID else {
+            return activeSpace.tabs.first
+        }
+        return activeSpace.tabs.first(where: { $0.id == activeTabID }) ?? activeSpace.tabs.first
+    }
+
+    public var activeManagedTab: ManagedWebTab? {
+        guard let tab = activeTab else { return nil }
+        return ensureManagedTab(for: tab, in: activeSpace)
+    }
+
+    public var activeURL: URL? {
+        if let managed = activeTab.flatMap({ managedTabs[$0.id] }), let url = managed.runtime.url {
+            return url
+        }
+        return activeTab?.url
+    }
+
+    public var activeHost: String? {
+        URLResolver.host(for: activeURL)
+    }
+
+    public var activeURLString: String {
+        activeURL?.absoluteString ?? activeTab?.urlString ?? ""
+    }
+
+    public var activeDRMService: DRMServiceMatch? {
+        guard let match = MediaCompatibility.detectDRMService(for: activeURL) else { return nil }
+        if dismissedDRMDomains.contains(match.domain) {
+            return nil
+        }
+        return match
+    }
+
+    public func runtimeState(for tabID: UUID) -> TabRuntimeState? {
+        managedTabs[tabID]?.runtime
+    }
+
+    public func isTabLoaded(_ tabID: UUID) -> Bool {
+        loadedTabIDs.contains(tabID)
+    }
+
+    // MARK: - WebView Lifecycle
+
+    @discardableResult
+    public func ensureManagedTab(for tab: BrowserTab, in space: Space) -> ManagedWebTab {
+        if let existing = managedTabs[tab.id] {
+            return existing
+        }
+
+        let managed = ManagedWebTab(
+            tab: tab,
+            space: space,
+            contentRuleList: compiledContentRuleList,
+            adBlockSettings: adBlockSettings,
+            compiledAdBlock: compiledAdBlockRules,
+            darkModeSettings: darkModeSettings
+        )
+
+        managed.onMetadataChanged = { [weak self] tabID, title, urlString in
+            self?.updateTabMetadata(tabID: tabID, title: title, urlString: urlString)
+        }
+        managed.onOpenNewTab = { [weak self] url, spaceID in
+            self?.openTab(url: url, inSpaceID: spaceID, activate: true)
+        }
+
+        managedTabs[tab.id] = managed
+        loadedTabIDs.insert(tab.id)
+        managed.webView.pageZoom = effectivePageZoom(forHost: URLResolver.host(for: tab.url))
+        return managed
+    }
+
+    private func unloadWebView(for tabID: UUID) {
+        if let managed = managedTabs.removeValue(forKey: tabID) {
+            managed.teardown()
+        }
+        loadedTabIDs.remove(tabID)
+    }
+
+    private func updateTabMetadata(tabID: UUID, title: String?, urlString: String?) {
+        var didChange = false
+        var updatedTitle: String?
+        var updatedURL: String?
+        var tabSpaceID: UUID?
+
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                tabSpaceID = spaces[sIdx].id
+                if let title, !title.isEmpty, spaces[sIdx].tabs[tIdx].title != title {
+                    spaces[sIdx].tabs[tIdx].title = title
+                    didChange = true
+                }
+                if let urlString, !urlString.isEmpty, spaces[sIdx].tabs[tIdx].urlString != urlString {
+                    spaces[sIdx].tabs[tIdx].urlString = urlString
+                    didChange = true
+                }
+                updatedTitle = spaces[sIdx].tabs[tIdx].title
+                updatedURL = spaces[sIdx].tabs[tIdx].urlString
+                break
+            }
+        }
+        if didChange {
+            scheduleSave()
+        }
+        if let finalURL = updatedURL, !finalURL.isEmpty {
+            if let managed = managedTabs[tabID] {
+                let targetZoom = effectivePageZoom(forHost: URLResolver.host(for: URL(string: finalURL)))
+                if abs(managed.webView.pageZoom - targetZoom) > 0.001 {
+                    managed.webView.pageZoom = targetZoom
+                }
+            }
+            recordHistory(
+                title: updatedTitle ?? finalURL,
+                urlString: finalURL,
+                spaceID: tabSpaceID
+            )
+        }
+    }
+
+    // MARK: - Browsing History
+
+    public func recordHistory(title: String, urlString: String, spaceID: UUID? = nil) {
+        guard urlString.hasPrefix("http://") || urlString.hasPrefix("https://") else { return }
+
+        // If the most recent entry has the exact same URL within the last 2 minutes, update its title/timestamp in place
+        if let first = history.first,
+           first.urlString == urlString,
+           Date().timeIntervalSince(first.visitedAt) < 120 {
+            if !title.isEmpty && first.title != title {
+                history[0].title = title
+                scheduleHistorySave()
+            }
+            return
+        }
+
+        let entry = HistoryEntry(
+            title: title,
+            urlString: urlString,
+            visitedAt: Date(),
+            spaceID: spaceID ?? activeSpaceID
+        )
+        history.insert(entry, at: 0)
+        if history.count > 2000 {
+            history.removeLast(history.count - 2000)
+        }
+        scheduleHistorySave()
+    }
+
+    public func deleteHistoryEntry(_ id: UUID) {
+        history.removeAll { $0.id == id }
+        scheduleHistorySave()
+    }
+
+    public func clearHistory() {
+        history.removeAll()
+        scheduleHistorySave()
+        showToast("Cleared browsing history")
+    }
+
+    public func toggleHistoryDrawer() {
+        isHistoryDrawerPresented.toggle()
+    }
+
+    // MARK: - Tab Management (Arc-style Pinned / Favorites / Folders / Today)
+
+    @discardableResult
+    public func openTab(
+        url: URL,
+        inSpaceID: UUID? = nil,
+        activate: Bool = true,
+        isPinned: Bool = false,
+        isFavorite: Bool = false,
+        folderID: UUID? = nil
+    ) -> BrowserTab {
+        let targetSpaceID = inSpaceID ?? activeSpaceID
+        guard let sIdx = spaces.firstIndex(where: { $0.id == targetSpaceID }) else {
+            return BrowserTab(urlString: url.absoluteString)
+        }
+
+        let pinnedFlag = isPinned || (folderID != nil)
+        let tab = BrowserTab(
+            title: URLResolver.host(for: url) ?? url.absoluteString,
+            urlString: url.absoluteString,
+            pinnedURLString: (pinnedFlag || isFavorite) ? url.absoluteString : nil,
+            isPinned: pinnedFlag,
+            isFavorite: isFavorite,
+            folderID: folderID
+        )
+        spaces[sIdx].tabs.append(tab)
+        if let folderID, let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == folderID }) {
+            spaces[sIdx].folders[fIdx].isExpanded = true
+        }
+        if activate {
+            spaces[sIdx].activeTabID = tab.id
+            activeSpaceID = targetSpaceID
+        }
+        scheduleSave()
+        return tab
+    }
+
+    public func navigateActiveTab(to input: String) {
+        guard let url = URLResolver.resolve(input) else { return }
+        if let currentTab = activeTab {
+            let managed = ensureManagedTab(for: currentTab, in: activeSpace)
+            managed.load(url: url)
+            updateTabMetadata(tabID: currentTab.id, title: nil, urlString: url.absoluteString)
+        } else {
+            openTab(url: url, activate: true)
+        }
+    }
+
+    public func openInputInNewTab(_ input: String, folderID: UUID? = nil) {
+        guard let url = URLResolver.resolve(input) else { return }
+        openTab(url: url, activate: true, isPinned: folderID != nil, folderID: folderID)
+    }
+
+    public func selectTab(_ tabID: UUID, inSpaceID: UUID? = nil) {
+        let targetID = inSpaceID ?? activeSpaceID
+        guard let sIdx = spaces.firstIndex(where: { $0.id == targetID }) else { return }
+        activeSpaceID = targetID
+        spaces[sIdx].activeTabID = tabID
+        if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+            spaces[sIdx].tabs[tIdx].lastAccessedAt = Date()
+        }
+        scheduleSave()
+    }
+
+    public func selectTabAtIndex(_ oneBasedIndex: Int) {
+        let ordered = activeSpace.orderedVisibleTabs
+        guard oneBasedIndex >= 1, oneBasedIndex <= ordered.count else { return }
+        selectTab(ordered[oneBasedIndex - 1].id)
+    }
+
+    public func selectRelativeTab(offset: Int) {
+        let ordered = activeSpace.orderedVisibleTabs
+        guard !ordered.isEmpty else { return }
+        if let activeID = activeTab?.id, let idx = ordered.firstIndex(where: { $0.id == activeID }) {
+            let nextIdx = (idx + offset + ordered.count) % ordered.count
+            selectTab(ordered[nextIdx].id)
+        } else {
+            selectTab(ordered[0].id)
+        }
+    }
+
+    /// Arc-style Cmd+W:
+    /// - Today tabs are closed and removed from the sidebar.
+    /// - Pinned/Favorite tabs stay in the sidebar but their WebView is unloaded (put to sleep) and focus moves to another tab.
+    public func closeOrSleepTab(_ tabID: UUID) {
+        guard let sIdx = spaces.firstIndex(where: { $0.tabs.contains(where: { $0.id == tabID }) }),
+              let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) else {
+            return
+        }
+
+        let tab = spaces[sIdx].tabs[tIdx]
+        if tab.isPinned || tab.isFavorite {
+            unloadWebView(for: tabID)
+            if spaces[sIdx].activeTabID == tabID {
+                let ordered = spaces[sIdx].orderedVisibleTabs
+                if let nextLoaded = ordered.first(where: { $0.id != tabID && loadedTabIDs.contains($0.id) }) {
+                    spaces[sIdx].activeTabID = nextLoaded.id
+                } else if let nextToday = spaces[sIdx].todayTabs.first(where: { $0.id != tabID }) {
+                    spaces[sIdx].activeTabID = nextToday.id
+                } else {
+                    spaces[sIdx].activeTabID = nil
+                }
+            }
+            showToast("Unloaded pinned tab")
+            scheduleSave()
+        } else {
+            deleteTab(tabID)
+        }
+    }
+
+    /// Permanently removes a tab (including pinned/favorite tabs) from the sidebar.
+    public func deleteTab(_ tabID: UUID) {
+        guard let sIdx = spaces.firstIndex(where: { $0.tabs.contains(where: { $0.id == tabID }) }),
+              let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) else {
+            return
+        }
+
+        let wasActive = (spaces[sIdx].activeTabID == tabID)
+        spaces[sIdx].tabs.remove(at: tIdx)
+        unloadWebView(for: tabID)
+
+        if wasActive {
+            if spaces[sIdx].tabs.isEmpty {
+                spaces[sIdx].activeTabID = nil
+            } else {
+                let nextIdx = min(tIdx, spaces[sIdx].tabs.count - 1)
+                spaces[sIdx].activeTabID = spaces[sIdx].tabs[nextIdx].id
+            }
+        }
+        scheduleSave()
+    }
+
+    public func closeTab(_ tabID: UUID) {
+        closeOrSleepTab(tabID)
+    }
+
+    public func closeActiveTab() {
+        if let tab = activeTab {
+            closeOrSleepTab(tab.id)
+        }
+    }
+
+    /// Arc-style Cmd+D: pins the active Today tab into the Space's Pinned section (or unpins it back to Today).
+    public func togglePinActiveTab() {
+        guard let tab = activeTab else { return }
+        togglePin(tabID: tab.id)
+        if let updated = activeSpace.tabs.first(where: { $0.id == tab.id }) {
+            if updated.isPinned {
+                showToast("Pinned to \(activeSpace.name)")
+            } else {
+                showToast("Moved back to Today")
+            }
+        }
+    }
+
+    public func togglePin(tabID: UUID) {
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                let newPinned = !spaces[sIdx].tabs[tIdx].isPinned
+                spaces[sIdx].tabs[tIdx].isPinned = newPinned
+                if newPinned {
+                    spaces[sIdx].tabs[tIdx].isFavorite = false
+                    spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
+                } else {
+                    spaces[sIdx].tabs[tIdx].folderID = nil
+                    spaces[sIdx].tabs[tIdx].pinnedURLString = nil
+                }
+                scheduleSave()
+                return
+            }
+        }
+    }
+
+    public func toggleFavorite(tabID: UUID) {
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                let newFav = !spaces[sIdx].tabs[tIdx].isFavorite
+                spaces[sIdx].tabs[tIdx].isFavorite = newFav
+                if newFav {
+                    spaces[sIdx].tabs[tIdx].isPinned = false
+                    spaces[sIdx].tabs[tIdx].folderID = nil
+                    spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
+                }
+                scheduleSave()
+                return
+            }
+        }
+    }
+
+    public func resetTabToPinnedURL(tabID: UUID) {
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                guard let homeURL = spaces[sIdx].tabs[tIdx].homeURL else { return }
+                spaces[sIdx].tabs[tIdx].urlString = homeURL.absoluteString
+                if let managed = managedTabs[tabID] {
+                    managed.load(url: homeURL)
+                }
+                scheduleSave()
+                showToast("Returned to pinned URL")
+                return
+            }
+        }
+    }
+
+    public func moveTab(_ tabID: UUID, toFolderID folderID: UUID?) {
+        for sIdx in spaces.indices {
+            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                spaces[sIdx].tabs[tIdx].isPinned = true
+                spaces[sIdx].tabs[tIdx].isFavorite = false
+                spaces[sIdx].tabs[tIdx].folderID = folderID
+                if spaces[sIdx].tabs[tIdx].pinnedURLString == nil {
+                    spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
+                }
+                if let folderID, let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == folderID }) {
+                    spaces[sIdx].folders[fIdx].isExpanded = true
+                }
+                scheduleSave()
+                return
+            }
+        }
+    }
+
+    public func clearTodayTabs() {
+        let sIdx = activeSpaceIndex
+        let toRemove = spaces[sIdx].todayTabs.map(\.id)
+        for id in toRemove {
+            unloadWebView(for: id)
+        }
+        spaces[sIdx].tabs.removeAll { !$0.isPinned && !$0.isFavorite }
+        if let activeID = spaces[sIdx].activeTabID,
+           !spaces[sIdx].tabs.contains(where: { $0.id == activeID }) {
+            spaces[sIdx].activeTabID = spaces[sIdx].tabs.first?.id
+        }
+        scheduleSave()
+        showToast("Cleared Today tabs")
+    }
+
+    // MARK: - Folder Management
+
+    @discardableResult
+    public func createFolder(name: String, parentFolderID: UUID? = nil, iconName: String = "folder") -> TabFolder {
+        let sIdx = activeSpaceIndex
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = TabFolder(
+            name: trimmed.isEmpty ? "New Folder" : trimmed,
+            iconName: iconName,
+            isExpanded: true,
+            parentFolderID: parentFolderID
+        )
+        spaces[sIdx].folders.append(folder)
+        if let parentFolderID, let pIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == parentFolderID }) {
+            spaces[sIdx].folders[pIdx].isExpanded = true
+        }
+        scheduleSave()
+        return folder
+    }
+
+    public func renameFolder(id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let sIdx = activeSpaceIndex
+        if let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == id }) {
+            spaces[sIdx].folders[fIdx].name = trimmed
+            scheduleSave()
+        }
+    }
+
+    public func toggleFolderExpanded(id: UUID) {
+        let sIdx = activeSpaceIndex
+        if let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == id }) {
+            spaces[sIdx].folders[fIdx].isExpanded.toggle()
+            scheduleSave()
+        }
+    }
+
+    public func deleteFolder(id: UUID) {
+        let sIdx = activeSpaceIndex
+        let parentID = spaces[sIdx].folders.first(where: { $0.id == id })?.parentFolderID
+        // Preserve tabs & subfolders by lifting them up to the parent folder (or top-level Pinned)
+        for tIdx in spaces[sIdx].tabs.indices where spaces[sIdx].tabs[tIdx].folderID == id {
+            spaces[sIdx].tabs[tIdx].folderID = parentID
+        }
+        for fIdx in spaces[sIdx].folders.indices where spaces[sIdx].folders[fIdx].parentFolderID == id {
+            spaces[sIdx].folders[fIdx].parentFolderID = parentID
+        }
+        spaces[sIdx].folders.removeAll { $0.id == id }
+        scheduleSave()
+    }
+
+    public func presentNewFolderSheet(parentFolderID: UUID? = nil) {
+        editingFolderID = nil
+        newFolderParentID = parentFolderID
+        isFolderEditorPresented = true
+    }
+
+    public func presentRenameFolderSheet(folderID: UUID) {
+        editingFolderID = folderID
+        newFolderParentID = nil
+        isFolderEditorPresented = true
+    }
+
+    // MARK: - Navigation & DRM Handoff
+
+    public func goBack() {
+        activeManagedTab?.webView.goBack()
+    }
+
+    public func goForward() {
+        activeManagedTab?.webView.goForward()
+    }
+
+    public func reloadOrStop() {
+        guard let managed = activeManagedTab else { return }
+        if managed.runtime.isLoading {
+            managed.webView.stopLoading()
+        } else {
+            managed.webView.reload()
+        }
+    }
+
+    public func copyCurrentURL() {
+        let urlStr = activeURLString
+        guard !urlStr.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlStr, forType: .string)
+        showToast("Copied URL")
+    }
+
+    public func openCurrentInSafari() {
+        guard let url = activeURL else { return }
+        if MediaCompatibility.openInSafari(url) {
+            showToast("Opened in Safari")
+        }
+    }
+
+    public func openCurrentInChromium() {
+        guard let url = activeURL else { return }
+        let label = MediaCompatibility.installedChromeName() ?? "external browser"
+        if MediaCompatibility.openInChromiumOrFallback(url) {
+            showToast("Opened in \(label)")
+        }
+    }
+
+    public func dismissDRMBannerForCurrentSite() {
+        if let domain = activeDRMService?.domain {
+            dismissedDRMDomains.insert(domain)
+        }
+    }
+
+    // MARK: - Space Management
+
+    public func selectSpace(_ spaceID: UUID) {
+        guard spaces.contains(where: { $0.id == spaceID }) else { return }
+        activeSpaceID = spaceID
+        scheduleSave()
+    }
+
+    public func selectSpaceAtIndex(_ oneBasedIndex: Int) {
+        guard oneBasedIndex >= 1, oneBasedIndex <= spaces.count else { return }
+        selectSpace(spaces[oneBasedIndex - 1].id)
+    }
+
+    public func selectRelativeSpace(offset: Int) {
+        guard spaces.count > 1 else { return }
+        let nextIdx = (activeSpaceIndex + offset + spaces.count) % spaces.count
+        selectSpace(spaces[nextIdx].id)
+    }
+
+    @discardableResult
+    public func createSpace(
+        name: String,
+        iconName: String,
+        primaryColor: RGBAColor,
+        secondaryColor: RGBAColor
+    ) -> Space {
+        let space = Space(
+            name: name.isEmpty ? "Space \(spaces.count + 1)" : name,
+            iconName: iconName,
+            primaryColor: primaryColor,
+            secondaryColor: secondaryColor,
+            folders: [],
+            tabs: []
+        )
+        spaces.append(space)
+        activeSpaceID = space.id
+        scheduleSave()
+        return space
+    }
+
+    public func updateSpace(
+        id: UUID,
+        name: String,
+        iconName: String,
+        primaryColor: RGBAColor,
+        secondaryColor: RGBAColor
+    ) {
+        guard let idx = spaces.firstIndex(where: { $0.id == id }) else { return }
+        spaces[idx].name = name.isEmpty ? spaces[idx].name : name
+        spaces[idx].iconName = iconName
+        spaces[idx].primaryColor = primaryColor
+        spaces[idx].secondaryColor = secondaryColor
+        scheduleSave()
+    }
+
+    public func deleteSpace(_ spaceID: UUID) {
+        guard spaces.count > 1,
+              let idx = spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        for tab in spaces[idx].tabs {
+            unloadWebView(for: tab.id)
+        }
+        spaces.remove(at: idx)
+        if activeSpaceID == spaceID {
+            activeSpaceID = spaces[max(0, idx - 1)].id
+        }
+        scheduleSave()
+    }
+
+    // MARK: - UI Controls
+
+    public func presentCommandBar(mode: CommandBarMode) {
+        commandBarMode = mode
+        isCommandBarPresented = true
+    }
+
+    public func toggleSidebar() {
+        isSidebarVisible.toggle()
+        scheduleSave()
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
+        toastWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toastMessage = nil
+            }
+        }
+        toastWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: item)
+    }
+
+    // MARK: - AdBlocker Controls
+
+    public func updateAdBlockSettings(_ mutate: (inout AdBlockSettings) -> Void, reloadActive: Bool = true) {
+        mutate(&adBlockSettings)
+        scheduleSave()
+        Task { @MainActor [weak self] in
+            await self?.recompileAdBlocker(reloadActive: reloadActive)
+        }
+    }
+
+    public func toggleAdBlockForCurrentSite() {
+        guard let host = activeHost else {
+            updateAdBlockSettings { $0.isEnabled.toggle() }
+            return
+        }
+        updateAdBlockSettings { settings in
+            if settings.disabledDomains.contains(host) {
+                settings.disabledDomains.remove(host)
+            } else {
+                settings.disabledDomains.insert(host)
+            }
+        }
+        let active = adBlockSettings.isActive(forHost: host)
+        showToast(active ? "AdBlock enabled on \(host)" : "AdBlock paused on \(host)")
+    }
+
+    public func recompileAdBlocker(reloadActive: Bool) async {
+        let (ruleList, compiled) = await AdBlockEngine.compileContentRuleList(from: adBlockSettings)
+        self.compiledContentRuleList = ruleList
+        self.compiledAdBlockRules = compiled
+        self.compiledRuleCount = compiled.ruleCount
+
+        for managed in managedTabs.values {
+            managed.updateContentRules(
+                contentRuleList: ruleList,
+                adBlockSettings: adBlockSettings,
+                compiledAdBlock: compiled,
+                darkModeSettings: darkModeSettings
+            )
+        }
+        if reloadActive {
+            activeManagedTab?.webView.reload()
+        }
+    }
+
+    // MARK: - Dark Mode Controls (Live update without reload!)
+
+    public func updateDarkModeGlobal(_ mutate: (inout DarkModeSiteConfig) -> Void) {
+        mutate(&darkModeSettings.global)
+        applyDarkModeEverywhere()
+        scheduleSave()
+    }
+
+    public func updateDarkModeForCurrentSite(_ mutate: (inout DarkModeSiteConfig) -> Void) {
+        guard let host = activeHost else {
+            updateDarkModeGlobal(mutate)
+            return
+        }
+        var current = darkModeSettings.siteOverrides[host] ?? darkModeSettings.global
+        mutate(&current)
+        darkModeSettings.siteOverrides[host] = current
+        applyDarkModeEverywhere()
+        scheduleSave()
+    }
+
+    public func resetDarkModeOverrideForCurrentSite() {
+        guard let host = activeHost else { return }
+        darkModeSettings.siteOverrides.removeValue(forKey: host)
+        applyDarkModeEverywhere()
+        scheduleSave()
+        showToast("Using global Dark Mode for \(host)")
+    }
+
+    public func toggleDarkModeQuick() {
+        if let host = activeHost, darkModeSettings.hasOverride(forHost: host) {
+            updateDarkModeForCurrentSite { $0.isEnabled.toggle() }
+            let enabled = darkModeSettings.effectiveConfig(forHost: host).isEnabled
+            showToast(enabled ? "Dark Mode ON (\(host))" : "Dark Mode OFF (\(host))")
+        } else {
+            updateDarkModeGlobal { $0.isEnabled.toggle() }
+            showToast(darkModeSettings.global.isEnabled ? "Dark Mode ON" : "Dark Mode OFF")
+        }
+    }
+
+    private func applyDarkModeEverywhere() {
+        for managed in managedTabs.values {
+            managed.updateUserScripts(
+                adBlockSettings: adBlockSettings,
+                compiledAdBlock: compiledAdBlockRules,
+                darkModeSettings: darkModeSettings
+            )
+            managed.applyDarkModeLive(settings: darkModeSettings)
+        }
+    }
+
+    // MARK: - Page Zoom (Cmd+ / Cmd- / Cmd+0)
+
+    public static let zoomSteps: [Double] = [
+        0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0
+    ]
+
+    public func effectivePageZoom(forHost host: String?) -> Double {
+        if let host = host?.lowercased(), !host.isEmpty, let custom = siteZoomLevels[host] {
+            return custom
+        }
+        return appearanceSettings.defaultPageZoom
+    }
+
+    public var activePageZoom: Double {
+        effectivePageZoom(forHost: activeHost)
+    }
+
+    public func zoomInActiveTab() {
+        let current = activePageZoom
+        let next = Self.zoomSteps.first(where: { $0 > current + 0.01 }) ?? Self.zoomSteps.last!
+        setZoomForActiveSite(next)
+    }
+
+    public func zoomOutActiveTab() {
+        let current = activePageZoom
+        let next = Self.zoomSteps.last(where: { $0 < current - 0.01 }) ?? Self.zoomSteps.first!
+        setZoomForActiveSite(next)
+    }
+
+    public func resetZoomActiveTab() {
+        if let host = activeHost {
+            siteZoomLevels.removeValue(forKey: host)
+        }
+        let target = appearanceSettings.defaultPageZoom
+        applyZoomToMatchingTabs(host: activeHost, zoom: target)
+        scheduleSave()
+        showToast("Zoom \(Int((target * 100).rounded()))%")
+    }
+
+    public func setZoomForActiveSite(_ zoom: Double) {
+        let clamped = max(0.5, min(3.0, zoom))
+        if let host = activeHost {
+            if abs(clamped - appearanceSettings.defaultPageZoom) < 0.005 {
+                siteZoomLevels.removeValue(forKey: host)
+            } else {
+                siteZoomLevels[host] = clamped
+            }
+            applyZoomToMatchingTabs(host: host, zoom: clamped)
+        } else {
+            appearanceSettings.defaultPageZoom = clamped
+            applyZoomEverywhere()
+        }
+        scheduleSave()
+        showToast("Zoom \(Int((clamped * 100).rounded()))%")
+    }
+
+    private func applyZoomToMatchingTabs(host: String?, zoom: Double) {
+        guard let host = host?.lowercased(), !host.isEmpty else {
+            activeManagedTab?.webView.pageZoom = zoom
+            return
+        }
+        for managed in managedTabs.values {
+            let tabHost = URLResolver.host(for: managed.webView.url ?? managed.runtime.url)
+            if tabHost == host {
+                managed.webView.pageZoom = zoom
+            }
+        }
+    }
+
+    private func applyZoomEverywhere() {
+        for managed in managedTabs.values {
+            let tabHost = URLResolver.host(for: managed.webView.url ?? managed.runtime.url)
+            managed.webView.pageZoom = effectivePageZoom(forHost: tabHost)
+        }
+    }
+
+    // MARK: - Appearance Settings
+
+    public func updateAppearance(_ mutate: (inout AppearanceSettings) -> Void) {
+        let previousDefaultZoom = appearanceSettings.defaultPageZoom
+        mutate(&appearanceSettings)
+        if abs(previousDefaultZoom - appearanceSettings.defaultPageZoom) > 0.001 {
+            applyZoomEverywhere()
+        }
+        scheduleSave()
+    }
+
+    public func resetAppearanceToDefaults() {
+        appearanceSettings = AppearanceSettings()
+        applyZoomEverywhere()
+        scheduleSave()
+        showToast("Reset appearance to defaults")
+    }
+
+    // MARK: - Persistence
+
+    private func scheduleSave() {
+        saveWorkItem?.cancel()
+        let snapshot = PersistedBrowserState(
+            spaces: spaces,
+            activeSpaceID: activeSpaceID,
+            isSidebarVisible: isSidebarVisible,
+            adBlockSettings: adBlockSettings,
+            darkModeSettings: darkModeSettings,
+            appearanceSettings: appearanceSettings,
+            siteZoomLevels: siteZoomLevels
+        )
+        let url = stateFileURL
+        let item = DispatchWorkItem {
+            Self.saveState(snapshot, to: url)
+        }
+        saveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    public func saveImmediately() {
+        let snapshot = PersistedBrowserState(
+            spaces: spaces,
+            activeSpaceID: activeSpaceID,
+            isSidebarVisible: isSidebarVisible,
+            adBlockSettings: adBlockSettings,
+            darkModeSettings: darkModeSettings,
+            appearanceSettings: appearanceSettings,
+            siteZoomLevels: siteZoomLevels
+        )
+        Self.saveState(snapshot, to: stateFileURL)
+        Self.saveHistory(history, to: historyFileURL)
+    }
+
+    private func scheduleHistorySave() {
+        historySaveWorkItem?.cancel()
+        let snapshot = history
+        let url = historyFileURL
+        let item = DispatchWorkItem {
+            Self.saveHistory(snapshot, to: url)
+        }
+        historySaveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
+    private static func loadHistory(from url: URL) -> [HistoryEntry] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([HistoryEntry].self, from: data)) ?? []
+    }
+
+    private static func saveHistory(_ entries: [HistoryEntry], to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(entries) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func defaultStateFileURL() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("Arch", isDirectory: true)
+            .appendingPathComponent("state.json")
+    }
+
+    private static func loadState(from url: URL) -> PersistedBrowserState? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PersistedBrowserState.self, from: data)
+    }
+
+    private static func saveState(_ state: PersistedBrowserState, to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(state) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func makeDefaultSpaces() -> [Space] {
+        let mainFolder = TabFolder(name: "Main", isExpanded: false)
+        let personalTabs = [
+            BrowserTab(title: "YouTube", urlString: "https://www.youtube.com", isFavorite: true),
+            BrowserTab(title: "GitHub", urlString: "https://github.com", isFavorite: true),
+            BrowserTab(title: "Wikipedia", urlString: "https://www.wikipedia.org", isPinned: true),
+            BrowserTab(title: "Apple Developer", urlString: "https://developer.apple.com", isPinned: true, folderID: mainFolder.id),
+            BrowserTab(title: "Google", urlString: "https://www.google.com")
+        ]
+        let personal = Space(
+            name: "Space 1",
+            iconName: "sparkles",
+            primaryColor: RGBAColor.presets[0].primary,
+            secondaryColor: RGBAColor.presets[0].secondary,
+            folders: [mainFolder],
+            tabs: personalTabs,
+            activeTabID: personalTabs.last?.id
+        )
+
+        let workTabs = [
+            BrowserTab(title: "Swift.org", urlString: "https://www.swift.org", isPinned: true),
+            BrowserTab(title: "WebKit", urlString: "https://webkit.org")
+        ]
+        let work = Space(
+            name: "Work",
+            iconName: "briefcase.fill",
+            primaryColor: RGBAColor.presets[2].primary,
+            secondaryColor: RGBAColor.presets[2].secondary,
+            folders: [],
+            tabs: workTabs,
+            activeTabID: workTabs.last?.id
+        )
+
+        return [personal, work]
+    }
+}

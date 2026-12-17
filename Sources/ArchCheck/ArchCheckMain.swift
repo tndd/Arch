@@ -1,0 +1,193 @@
+import AppKit
+import ArchCore
+import CoreGraphics
+import Foundation
+@preconcurrency import WebKit
+
+@main
+struct ArchCheck {
+    static func main() async {
+        var passed = 0
+        var failed = 0
+
+        func check(_ name: String, _ condition: @autoclosure () -> Bool) {
+            if condition() {
+                passed += 1
+                print("  [PASS] \(name)")
+            } else {
+                failed += 1
+                print("  [FAIL] \(name)")
+            }
+        }
+
+        print("Running ArchCore verification...")
+
+        // 1. URL Resolution
+        check("Explicit https URL", URLResolver.resolve("https://apple.com")?.absoluteString == "https://apple.com")
+        check("Domain auto-https", URLResolver.resolve("github.com/apple/swift")?.absoluteString == "https://github.com/apple/swift")
+        check("Localhost auto-http", URLResolver.resolve("localhost:3000")?.absoluteString == "http://localhost:3000")
+        check("IPv4 auto-http", URLResolver.resolve("127.0.0.1:8080/api")?.absoluteString == "http://127.0.0.1:8080/api")
+        let searchURL = URLResolver.resolve("swift webkit browser")
+        check("Search query fallback", searchURL?.host == "www.google.com" && searchURL?.path == "/search")
+        check("Host normalization strips www", URLResolver.host(for: URL(string: "https://www.example.com/path")) == "example.com")
+
+        // 2. AdBlock Rules & Custom Filters
+        var adSettings = AdBlockSettings()
+        adSettings.disabledDomains = ["example.com"]
+        adSettings.customFilters = """
+        ! Comment line
+        ||custom-ad.test^
+        ##.custom-banner
+        news.test##.promo-box
+        """
+        let compiled = AdBlockEngine.buildRules(from: adSettings)
+        check("AdBlock builds >50 rules", compiled.ruleCount > 50)
+        check("AdBlock parses global cosmetic filter", compiled.cosmeticSelectors.contains(".custom-banner"))
+        check("AdBlock parses domain cosmetic filter", compiled.domainCosmeticSelectors["news.test"]?.contains(".promo-box") == true)
+        check("AdBlock parses ||domain^ custom rule", compiled.contentRuleListJSON.contains("custom-ad\\\\.test"))
+        check("AdBlock encodes unless-domain whitelist", compiled.contentRuleListJSON.contains("*example.com"))
+        check("AdBlock whitelist check active", adSettings.isActive(forHost: "other.com") == true)
+        check("AdBlock whitelist check disabled", adSettings.isActive(forHost: "example.com") == false)
+
+        // 3. Real WebKit WKContentRuleList compilation check (including YouTube specialized rules)
+        let (ruleList, _) = await AdBlockEngine.compileContentRuleList(from: adSettings)
+        check("WebKit WKContentRuleListStore compiles rules without error", ruleList != nil)
+
+        let ytScript = AdBlockEngine.cosmeticUserScriptSource(settings: adSettings, compiled: compiled)
+        check("AdBlock script includes YouTube json-prune & instant skip", ytScript.contains("adPlacements") && ytScript.contains("ytp-skip-ad-button"))
+
+        // 4. Dark Mode CSS & Per-Site Overrides
+        var darkSettings = DarkModeSettings()
+        darkSettings.global.isEnabled = true
+        darkSettings.global.brightness = 110
+        darkSettings.global.contrast = 95
+        darkSettings.global.sepia = 15
+        darkSettings.global.grayscale = 10
+        darkSettings.global.customCSS = "a { color: #8ab4f8 !important; }"
+
+        let css = DarkModeEngine.buildCSS(for: darkSettings.global)
+        check("DarkMode CSS contains invert filter", css.contains("invert("))
+        check("DarkMode CSS applies contrast slider", css.contains("contrast(0.95)"))
+        check("DarkMode CSS applies sepia slider", css.contains("sepia(0.15)"))
+        check("DarkMode CSS applies grayscale slider", css.contains("grayscale(0.10)"))
+        check("DarkMode CSS appends custom CSS", css.contains("a { color: #8ab4f8 !important; }"))
+
+        var override = darkSettings.global
+        override.isEnabled = false
+        darkSettings.siteOverrides["dark-native.example"] = override
+        check("DarkMode site override disables site", darkSettings.effectiveConfig(forHost: "dark-native.example").isEnabled == false)
+        check("DarkMode global stays active for other sites", darkSettings.effectiveConfig(forHost: "light.example").isEnabled == true)
+        check("DarkMode disabled site emits empty CSS", DarkModeEngine.buildCSS(for: override).isEmpty)
+
+        // 5. DRM Service Detection
+        check("DRM detects Netflix", MediaCompatibility.detectDRMService(for: URL(string: "https://www.netflix.com/watch/123"))?.serviceName == "Netflix")
+        check("DRM detects Amazon Prime Video path", MediaCompatibility.detectDRMService(for: URL(string: "https://www.amazon.co.jp/gp/video/detail/B001"))?.serviceName == "Amazon Prime Video")
+        check("DRM ignores normal Amazon shopping", MediaCompatibility.detectDRMService(for: URL(string: "https://www.amazon.co.jp/dp/B001")) == nil)
+        check("DRM ignores normal websites", MediaCompatibility.detectDRMService(for: URL(string: "https://github.com")) == nil)
+
+        // 6. BrowserStore Spaces, Cmd+D Pinning, Folders, Sleep-on-close, and Persistence
+        let storeOK = await MainActor.run { () -> Bool in
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-check-\(UUID().uuidString)", isDirectory: true)
+            let tempURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            let initialCount = store.spaces.count
+            let newSpace = store.createSpace(
+                name: "Dev",
+                iconName: "terminal.fill",
+                primaryColor: RGBAColor.presets[1].primary,
+                secondaryColor: RGBAColor.presets[1].secondary
+            )
+            let tab = store.openTab(url: URL(string: "https://swift.org")!)
+            // Cmd+D pin
+            store.togglePinActiveTab()
+            let pinnedOK = store.activeSpace.topLevelPinnedTabs.contains(where: { $0.id == tab.id && $0.pinnedURLString == "https://swift.org" })
+
+            // Folder creation & moving tab into folder
+            let folder = store.createFolder(name: "AI")
+            let subFolder = store.createFolder(name: "Models", parentFolderID: folder.id)
+            store.moveTab(tab.id, toFolderID: subFolder.id)
+            let movedIntoSubfolder = store.activeSpace.tabs(inFolder: subFolder.id).contains(where: { $0.id == tab.id })
+
+            // Cmd+W on pinned tab should keep tab in sidebar (sleep, not delete)
+            store.closeActiveTab()
+            let keptInSidebarAfterClose = store.activeSpace.tabs.contains(where: { $0.id == tab.id })
+
+            // Deleting subfolder lifts tab to parent folder
+            store.deleteFolder(id: subFolder.id)
+            let liftedToParent = store.activeSpace.tabs(inFolder: folder.id).contains(where: { $0.id == tab.id })
+
+            // History recording & persistence
+            store.recordHistory(title: "Swift.org", urlString: "https://swift.org")
+            store.recordHistory(title: "YouTube", urlString: "https://www.youtube.com/watch?v=123")
+            let historyRecorded = store.history.count == 2 && store.history.first?.title == "YouTube"
+
+            // Appearance settings & per-site zoom persistence
+            store.updateAppearance {
+                $0.sidebarFontSize = 15.0
+                $0.uiScale = 1.15
+                $0.favoriteColumns = 3
+            }
+            let zoomTab = store.openTab(url: URL(string: "https://example.org")!)
+            store.selectTab(zoomTab.id)
+            store.zoomInActiveTab()
+            let zoomedIn = abs(store.activePageZoom - 1.1) < 0.001
+
+            store.saveImmediately()
+
+            let reloaded = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            return initialCount >= 2
+                && pinnedOK
+                && movedIntoSubfolder
+                && keptInSidebarAfterClose
+                && liftedToParent
+                && historyRecorded
+                && zoomedIn
+                && reloaded.spaces.count == initialCount + 1
+                && reloaded.activeSpaceID == newSpace.id
+                && reloaded.activeSpace.folders.contains(where: { $0.name == "AI" })
+                && reloaded.activeSpace.tabs(inFolder: folder.id).first?.urlString == "https://swift.org"
+                && reloaded.history.count == 2
+                && reloaded.appearanceSettings.sidebarFontSize == 15.0
+                && reloaded.appearanceSettings.uiScale == 1.15
+                && reloaded.appearanceSettings.favoriteColumns == 3
+                && abs(reloaded.effectivePageZoom(forHost: "example.org") - 1.1) < 0.001
+        }
+        check("BrowserStore Cmd+D Pin, Folders, History, Zoom, Appearance, and Persistence", storeOK)
+
+        // 7. FaviconImageProcessor strips opaque white matte & inverts monochrome glyph on dark themes
+        let faviconOK: Bool = {
+            let size = NSSize(width: 64, height: 64)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 16, y: 16, width: 32, height: 32)).fill()
+            img.unlockFocus()
+
+            let adapted = FaviconImageProcessor.adapt(img, isDarkBackground: true)
+            var rect = CGRect(x: 0, y: 0, width: 64, height: 64)
+            guard let cg = adapted.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+                  let data = cg.dataProvider?.data as Data? else {
+                return false
+            }
+            let bytesPerRow = cg.bytesPerRow
+            // Corner (0,0) must now be transparent
+            let cornerAlpha = data[3]
+            // Center (32,32) must now be crisp white & opaque
+            let centerOffset = 32 * bytesPerRow + 32 * 4
+            let centerR = data[centerOffset]
+            let centerA = data[centerOffset + 3]
+            return cornerAlpha < 10 && centerR > 230 && centerA > 230
+        }()
+        check("FaviconImageProcessor converts white-matte monochrome icon to transparent white glyph", faviconOK)
+
+        print("Summary: \(passed) passed, \(failed) failed")
+        if failed > 0 {
+            Foundation.exit(1)
+        }
+    }
+}

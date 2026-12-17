@@ -1,0 +1,311 @@
+import AppKit
+import Foundation
+import Observation
+@preconcurrency import WebKit
+
+@MainActor
+@Observable
+public final class TabRuntimeState {
+    public var title: String
+    public var url: URL?
+    public var isLoading: Bool = false
+    public var estimatedProgress: Double = 0
+    public var canGoBack: Bool = false
+    public var canGoForward: Bool = false
+    public var blockedCount: Int = 0
+
+    public init(title: String = "New Tab", url: URL? = nil) {
+        self.title = title
+        self.url = url
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(_ delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+@MainActor
+public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    public let tabID: UUID
+    public let spaceID: UUID
+    public let webView: WKWebView
+    public let runtime: TabRuntimeState
+
+    public var onMetadataChanged: ((UUID, String?, String?) -> Void)?
+    public var onOpenNewTab: ((URL, UUID) -> Void)?
+
+    private var observations: [NSKeyValueObservation] = []
+
+    public init(
+        tab: BrowserTab,
+        space: Space,
+        contentRuleList: WKContentRuleList?,
+        adBlockSettings: AdBlockSettings,
+        compiledAdBlock: CompiledAdBlockRules,
+        darkModeSettings: DarkModeSettings
+    ) {
+        self.tabID = tab.id
+        self.spaceID = space.id
+        self.runtime = TabRuntimeState(title: tab.title, url: tab.url)
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: space.profileID)
+        config.applicationNameForUserAgent = "Version/18.3 Safari/605.1.15"
+        config.preferences.isElementFullscreenEnabled = true
+        config.allowsAirPlayForMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+
+        let controller = WKUserContentController()
+        if let contentRuleList {
+            controller.add(contentRuleList)
+        }
+        config.userContentController = controller
+
+        self.webView = WKWebView(frame: .zero, configuration: config)
+        self.webView.customUserAgent = MediaCompatibility.safariCompatibleUserAgent
+        self.webView.allowsBackForwardNavigationGestures = true
+        self.webView.allowsMagnification = true
+        self.webView.isInspectable = true
+        self.webView.setValue(false, forKey: "drawsBackground")
+
+        super.init()
+
+        self.webView.navigationDelegate = self
+        self.webView.uiDelegate = self
+
+        let weakHandler = WeakScriptMessageHandler(self)
+        controller.add(weakHandler, name: "archAdBlock")
+
+        updateUserScripts(
+            adBlockSettings: adBlockSettings,
+            compiledAdBlock: compiledAdBlock,
+            darkModeSettings: darkModeSettings
+        )
+
+        setupObservations()
+
+        if let initialURL = tab.url {
+            self.webView.load(URLRequest(url: initialURL))
+        }
+    }
+
+    deinit {
+        observations.forEach { $0.invalidate() }
+    }
+
+    public func teardown() {
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAdBlock")
+        webView.removeFromSuperview()
+    }
+
+    public func load(url: URL) {
+        runtime.blockedCount = 0
+        webView.load(URLRequest(url: url))
+    }
+
+    public func updateContentRules(
+        contentRuleList: WKContentRuleList?,
+        adBlockSettings: AdBlockSettings,
+        compiledAdBlock: CompiledAdBlockRules,
+        darkModeSettings: DarkModeSettings
+    ) {
+        let controller = webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if let contentRuleList {
+            controller.add(contentRuleList)
+        }
+        updateUserScripts(
+            adBlockSettings: adBlockSettings,
+            compiledAdBlock: compiledAdBlock,
+            darkModeSettings: darkModeSettings
+        )
+    }
+
+    public func updateUserScripts(
+        adBlockSettings: AdBlockSettings,
+        compiledAdBlock: CompiledAdBlockRules,
+        darkModeSettings: DarkModeSettings
+    ) {
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+
+        let darkStartSource = DarkModeEngine.documentStartScript(settings: darkModeSettings)
+        let darkScript = WKUserScript(
+            source: darkStartSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(darkScript)
+
+        let cosmeticSource = AdBlockEngine.cosmeticUserScriptSource(
+            settings: adBlockSettings,
+            compiled: compiledAdBlock
+        )
+        if !cosmeticSource.isEmpty {
+            let adScript = WKUserScript(
+                source: cosmeticSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            controller.addUserScript(adScript)
+        }
+    }
+
+    public func applyDarkModeLive(settings: DarkModeSettings) {
+        let host = URLResolver.host(for: webView.url ?? runtime.url)
+        let config = settings.effectiveConfig(forHost: host)
+        let script = DarkModeEngine.liveUpdateScript(for: config)
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func setupObservations() {
+        observations = [
+            webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let newTitle = self.webView.title, !newTitle.isEmpty {
+                        self.runtime.title = newTitle
+                        self.onMetadataChanged?(self.tabID, newTitle, nil)
+                    }
+                }
+            },
+            webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let newURL = self.webView.url
+                    self.runtime.url = newURL
+                    if let urlString = newURL?.absoluteString {
+                        self.onMetadataChanged?(self.tabID, nil, urlString)
+                    }
+                }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.runtime.isLoading = self.webView.isLoading
+                }
+            },
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.runtime.estimatedProgress = self.webView.estimatedProgress
+                }
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.runtime.canGoBack = self.webView.canGoBack
+                }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.runtime.canGoForward = self.webView.canGoForward
+                }
+            }
+        ]
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        runtime.blockedCount = 0
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        // Middle-click or Cmd-click opens link in a new tab
+        if navigationAction.navigationType == .linkActivated,
+           let url = navigationAction.request.url {
+            let flags = navigationAction.modifierFlags
+            if flags.contains(.command) || navigationAction.buttonNumber == 2 {
+                onOpenNewTab?(url, spaceID)
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    // MARK: - WKUIDelegate
+
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            onOpenNewTab?(url, spaceID)
+        }
+        return nil
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.prompt)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = frame.request.url?.host ?? "Arch"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        completionHandler()
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = frame.request.url?.host ?? "Arch"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let response = alert.runModal()
+        completionHandler(response == .alertFirstButtonReturn)
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "archAdBlock",
+              let body = message.body as? [String: Any],
+              let count = body["blocked"] as? Int else {
+            return
+        }
+        runtime.blockedCount = count
+    }
+}
