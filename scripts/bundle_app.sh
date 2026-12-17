@@ -3,8 +3,17 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
+INSTALL_FLAG="${2:-}"
 APP_NAME="Arch"
-DIST_DIR="$ROOT_DIR/dist"
+if [[ "$INSTALL_FLAG" == "--install" || "$CONFIG" == "--install" ]]; then
+    if [[ "$CONFIG" == "--install" ]]; then
+        CONFIG="release"
+    fi
+    DIST_DIR="/Applications"
+    rm -rf "$ROOT_DIR/dist/${APP_NAME}.app"
+else
+    DIST_DIR="$ROOT_DIR/dist"
+fi
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -46,7 +55,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key>
     <string>Arch</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon.icns</string>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
