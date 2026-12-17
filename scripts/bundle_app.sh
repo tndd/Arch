@@ -46,13 +46,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key>
     <string>Arch</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>AppIcon.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.3.1</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
@@ -76,6 +76,13 @@ PLIST
 
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+
+echo "==> Refreshing LaunchServices icon cache..."
+touch "$APP_BUNDLE" "$CONTENTS_DIR/Info.plist" "$RESOURCES_DIR/AppIcon.icns" 2>/dev/null || true
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f -R -trusted "$APP_BUNDLE" >/dev/null 2>&1 || "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 echo "==> Done! Launch with:"
 echo "    open \"$APP_BUNDLE\""
