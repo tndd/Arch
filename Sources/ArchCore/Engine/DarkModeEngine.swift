@@ -4,7 +4,7 @@ public enum DarkModeEngine {
     public static let styleElementID = "arch-dark-reader-style"
 
     public static func buildCSS(for config: DarkModeSiteConfig) -> String {
-        guard config.isEnabled else { return "" }
+        guard config.activation != .off else { return "" }
 
         let brightness = String(format: "%.2f", max(0.5, min(1.5, config.brightness / 100.0)))
         let contrast = String(format: "%.2f", max(0.5, min(1.5, config.contrast / 100.0)))
@@ -55,7 +55,7 @@ public enum DarkModeEngine {
 
         let extraCSS = config.customCSS.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return """
+        let rawRules = """
         html {
             background-color: \(rootBackground) !important;
             filter: \(rootFilter) !important;
@@ -68,6 +68,21 @@ public enum DarkModeEngine {
         \(mediaRule)
         \(extraCSS)
         """
+
+        switch config.activation {
+        case .off:
+            return ""
+        case .on:
+            return rawRules
+        case .auto:
+            // Native WebKit CSS media query: zero JS overhead, zero flicker,
+            // and reacts instantaneously whenever macOS switches Light <-> Dark Mode.
+            return """
+            @media (prefers-color-scheme: dark) {
+            \(rawRules)
+            }
+            """
+        }
     }
 
     /// Generates JS that applies or removes Dark Mode immediately on the current document.

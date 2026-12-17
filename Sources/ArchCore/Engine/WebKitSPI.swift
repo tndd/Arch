@@ -176,6 +176,11 @@ public struct WebKitTabDiagnostics: Equatable, Sendable {
 @MainActor
 public enum WebKitSPI {
     private static var cachedFeaturesByKey: [String: NSObject]?
+    /// Authoritative weak tracker for WKWebViews suspended via `_suspendPage:`.
+    /// macOS 15 WebKit's `_isSuspended` getter can return `false` even while `_suspendPage:`
+    /// leaves the WebView in a suspended state where `reload()`/`goBack()`/`goForward()` throw
+    /// `NSInternalInconsistencyException: 'The WKWebView is suspended'`.
+    private static let trackedSuspendedWebViews = NSHashTable<WKWebView>.weakObjects()
 
     public static var isSafeModeActive: Bool {
         SPISafeModeGuard.shared.isSafeModeActive
@@ -231,7 +236,15 @@ public enum WebKitSPI {
             setBool(false, on: webView.configuration.preferences, selectorName: "_setResourceUsageOverlayVisible:")
             setBool(false, on: webView.configuration.preferences, selectorName: "_setCompositingBordersVisible:")
             setBool(false, on: webView.configuration.preferences, selectorName: "_setCompositingRepaintCountersVisible:")
+            // Never leave a page stranded in suspended state if SPIs were turned off
+            if isPageSuspended(webView) {
+                callResumePage(on: webView)
+            }
             return
+        }
+
+        if !settings.enableDeepPageSuspend, isPageSuspended(webView) {
+            callResumePage(on: webView)
         }
 
         setBool(settings.enableInvisibleAutoplayBlock, on: webView.configuration, selectorName: "_setInvisibleAutoplayNotPermitted:")
@@ -272,6 +285,12 @@ public enum WebKitSPI {
         for webView: WKWebView,
         settings: ExperimentalEngineSettings
     ) {
+        // Always resume a previously suspended page when bringing it back to the foreground,
+        // even if Deep Page Suspend or Master SPI was toggled off in the meantime.
+        if !isBackground, isPageSuspended(webView) {
+            callResumePage(on: webView)
+        }
+
         guard settings.masterSPIEnabled, !isSafeModeActive else { return }
 
         if settings.enableBackgroundAnimationFreeze {
@@ -285,23 +304,71 @@ public enum WebKitSPI {
         if settings.enableDeepPageSuspend {
             if isBackground {
                 // Skip suspending if actively playing audio (keeps BGM/YouTube alive)
-                if !getBool(on: webView, selectorName: "_isPlayingAudio", defaultValue: false) {
-                    callBoolCompletionSPI(on: webView, selectorName: "_suspendPage:")
+                if !getBool(on: webView, selectorName: "_isPlayingAudio", defaultValue: false),
+                   !trackedSuspendedWebViews.contains(webView) {
+                    callSuspendPage(on: webView)
                 }
-            } else {
-                callBoolCompletionSPI(on: webView, selectorName: "_resumePage:")
+            } else if isPageSuspended(webView) {
+                callResumePage(on: webView)
             }
+        }
+    }
+
+    public static func isPageSuspended(_ webView: WKWebView) -> Bool {
+        trackedSuspendedWebViews.contains(webView)
+            || getBool(on: webView, selectorName: "_isSuspended", defaultValue: false)
+    }
+
+    /// Ensures a WKWebView is not in WebKit's suspended state before invoking navigation
+    /// methods (`reload()`, `goBack()`, `goForward()`, `load(_:)`) which throw
+    /// `NSInternalInconsistencyException: 'The WKWebView is suspended'` if called while suspended.
+    public static func ensureResumed(
+        _ webView: WKWebView,
+        then action: @escaping @MainActor () -> Void
+    ) {
+        guard isPageSuspended(webView) else {
+            action()
+            return
+        }
+        Task { @MainActor in
+            _ = await resumePage(webView)
+            action()
         }
     }
 
     public static func suspendPage(_ webView: WKWebView) async -> Bool {
         guard !isSafeModeActive else { return false }
-        return await callBoolCompletionSPIAsync(on: webView, selectorName: "_suspendPage:")
+        trackedSuspendedWebViews.add(webView)
+        let ok = await callBoolCompletionSPIAsync(on: webView, selectorName: "_suspendPage:")
+        if !ok {
+            trackedSuspendedWebViews.remove(webView)
+        }
+        return ok
     }
 
     public static func resumePage(_ webView: WKWebView) async -> Bool {
-        guard !isSafeModeActive else { return false }
-        return await callBoolCompletionSPIAsync(on: webView, selectorName: "_resumePage:")
+        let ok = await callBoolCompletionSPIAsync(on: webView, selectorName: "_resumePage:")
+        trackedSuspendedWebViews.remove(webView)
+        return ok
+    }
+
+    private static func callSuspendPage(on webView: WKWebView) {
+        trackedSuspendedWebViews.add(webView)
+        Task { @MainActor [weak webView] in
+            guard let webView else { return }
+            let ok = await callBoolCompletionSPIAsync(on: webView, selectorName: "_suspendPage:")
+            if !ok {
+                trackedSuspendedWebViews.remove(webView)
+            }
+        }
+    }
+
+    private static func callResumePage(on webView: WKWebView) {
+        Task { @MainActor [weak webView] in
+            guard let webView else { return }
+            _ = await callBoolCompletionSPIAsync(on: webView, selectorName: "_resumePage:")
+            trackedSuspendedWebViews.remove(webView)
+        }
     }
 
     // MARK: - Live Process & Tab Diagnostics
@@ -310,7 +377,7 @@ public enum WebKitSPI {
         WebKitTabDiagnostics(
             webProcessPID: getInt32(on: webView, selectorName: "_webProcessIdentifier", defaultValue: 0),
             gpuProcessPID: getInt32(on: webView, selectorName: "_gpuProcessIdentifier", defaultValue: 0),
-            isSuspended: getBool(on: webView, selectorName: "_isSuspended", defaultValue: false),
+            isSuspended: isPageSuspended(webView),
             isPlayingAudio: getBool(on: webView, selectorName: "_isPlayingAudio", defaultValue: false),
             hasSleepDisabler: getBool(on: webView, selectorName: "_hasSleepDisabler", defaultValue: false),
             webProcessState: getInt(on: webView, selectorName: "_webProcessState", defaultValue: -1),

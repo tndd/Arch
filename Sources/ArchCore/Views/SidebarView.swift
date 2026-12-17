@@ -295,21 +295,33 @@ public struct SidebarView: View {
 
             GeometryReader { scrollGeo in
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 8 * uiScale) {
+                    VStack(alignment: .leading, spacing: 6) {
                         if !store.activeSpace.favoriteTabs.isEmpty || dragSession.draggingTabID != nil {
                             favoritesGrid(palette: p)
-                                .padding(.top, 2)
                         }
 
-                        // Isolated space header (local hover state)
+                        // Isolated space header (local hover state, click to collapse/expand pinned section)
                         SidebarSpaceHeaderRowView(
                             store: store,
                             fontSize: fontSize,
                             uiScale: uiScale,
-                            secondaryText: p.secondaryText
+                            palette: p
+                        )
+                        .onDrop(
+                            of: [UTType.text],
+                            delegate: PinnedSectionDropDelegate(
+                                store: store,
+                                dragSession: dragSession,
+                                isTargeted: $isPinnedDropTargeted
+                            )
                         )
 
-                        pinnedSection(palette: p)
+                        let hasPinnedContent = !store.activeSpace.topLevelPinnedTabs.isEmpty
+                            || !store.activeSpace.childFolders(of: nil).isEmpty
+                        if (!store.activeSpace.isPinnedSectionCollapsed && hasPinnedContent) || dragSession.isDragging {
+                            pinnedSection(palette: p)
+                        }
+
                         todayDivider(palette: p)
                         newTabButton(palette: p)
                         todaySection(palette: p)
@@ -465,8 +477,7 @@ public struct SidebarView: View {
                 )
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 8, alignment: .topLeading)
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: dragSession.isDragging ? 24 : 0, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .stroke(isPinnedDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
@@ -753,7 +764,7 @@ private struct SidebarURLBarView: View {
     let palette: SidebarThemePalette
 
     var body: some View {
-        let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
+        let isDarkActive = store.isDarkModeActiveForCurrentSite
         let translationStatus = store.activeTabTranslationStatus
         let isTranslated: Bool = {
             if case .translated = translationStatus { return true }
@@ -851,24 +862,51 @@ private struct SidebarURLBarView: View {
     }
 }
 
-// MARK: - Isolated Space Header Row (Local Hover State)
+// MARK: - Isolated Space Header Row (Local Hover State & Collapsible Pinned Toggle)
 
 private struct SidebarSpaceHeaderRowView: View {
     let store: BrowserStore
     let fontSize: CGFloat
     let uiScale: CGFloat
-    let secondaryText: Color
+    let palette: SidebarThemePalette
 
     @State private var isHovered: Bool = false
 
-    var body: some View {
-        HStack(spacing: 5) {
-            Text(store.activeSpace.name)
-                .font(.system(size: max(11, fontSize - 1.5), weight: .semibold))
-                .foregroundStyle(secondaryText)
-                .lineLimit(1)
+    private var isCollapsed: Bool {
+        store.activeSpace.isPinnedSectionCollapsed
+    }
 
-            Spacer()
+    private var showChevron: Bool {
+        isCollapsed || isHovered
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    store.toggleActiveSpacePinnedCollapsed()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    if showChevron {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: max(9.5, fontSize - 4.0), weight: .semibold))
+                            .foregroundStyle(palette.secondaryText.opacity(isCollapsed ? 0.9 : 0.85))
+                            .frame(width: 11, alignment: .center)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    }
+
+                    Text(store.activeSpace.name)
+                        .font(.system(size: max(11, fontSize - 1.5), weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isCollapsed ? "Expand Pinned Tabs" : "Collapse Pinned Tabs")
 
             Menu {
                 Button("New Folder… (⌘⇧F)") {
@@ -902,20 +940,26 @@ private struct SidebarSpaceHeaderRowView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 11.5 * uiScale, weight: .semibold))
-                    .foregroundStyle(secondaryText)
+                    .foregroundStyle(palette.secondaryText)
                     .frame(width: 22, height: 18)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .opacity(isHovered ? 0.85 : 0.0)
-            .animation(.easeInOut(duration: 0.14), value: isHovered)
+            .opacity(isHovered ? 0.88 : 0.0)
+            .allowsHitTesting(isHovered)
             .help("Space Options")
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 4)
-        .contentShape(Rectangle())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered ? palette.surfaceFill : .clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .animation(.easeInOut(duration: 0.14), value: isHovered)
+        .animation(.easeInOut(duration: 0.16), value: isCollapsed)
         .onHover { hovering in
             isHovered = hovering
         }

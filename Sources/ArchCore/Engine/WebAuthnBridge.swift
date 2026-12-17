@@ -459,16 +459,37 @@ public enum WebAuthnBridge {
         return data
     }
 
-    // MARK: - Injected WebAuthn + Password Autofill / Save Bridge JS
+    // MARK: - Injected WebAuthn + Password Autofill / Save Bridge JS (Isolated Content World)
 
+    /// Legacy combined entry point (retained for compatibility with existing checks).
     public static func userScriptSource(passkeyEnabled: Bool, promptSavePasswords: Bool) -> String {
-        let passkeyFlag = passkeyEnabled ? "true" : "false"
-        let saveFlag = promptSavePasswords ? "true" : "false"
+        let token = "compat"
+        let pageJS = passkeyEnabled ? pageWorldPasskeyShimSource(channelToken: token) : ""
+        let clientJS = clientWorldVaultScriptSource(
+            passkeyEnabled: passkeyEnabled,
+            promptSavePasswords: promptSavePasswords,
+            channelToken: token
+        )
+        return pageJS + "\n" + clientJS
+    }
+
+    /// Minimal `.page`-world WebAuthn shim:
+    /// - Leaves ZERO `window.__arch*` globals on `window`
+    /// - NEVER accesses `window.webkit`
+    /// - Masks `navigator.credentials.create/get` `toString()` as `[native code]`
+    /// - Communicates with `WKContentWorld.defaultClient` via a private per-tab `CustomEvent` pair
+    public static func pageWorldPasskeyShimSource(channelToken: String) -> String {
+        let reqEvent = "__wa_req_\(channelToken)"
+        let resEvent = "__wa_res_\(channelToken)"
 
         return """
         (function() {
-            if (window.__archVaultBridgeInstalled) return;
-            window.__archVaultBridgeInstalled = true;
+            if (!window.isSecureContext || !navigator.credentials) return;
+
+            const reqEventName = "\(reqEvent)";
+            const resEventName = "\(resEvent)";
+            const pending = new Map();
+            let reqSeq = 1;
 
             function toB64Url(buf) {
                 if (!buf) return '';
@@ -488,93 +509,94 @@ public enum WebAuthnBridge {
                 return out.buffer;
             }
 
-            // =================================================================
-            // 1. W3C WebAuthn Passkey Bridge (Bitwarden Vault + Touch ID)
-            // =================================================================
-            if (\(passkeyFlag) && window.isSecureContext && navigator.credentials) {
-                const pending = new Map();
-                let reqSeq = 1;
+            const origGet = navigator.credentials.get.bind(navigator.credentials);
+            const origCreate = navigator.credentials.create.bind(navigator.credentials);
 
-                const origGet = navigator.credentials.get.bind(navigator.credentials);
-                const origCreate = navigator.credentials.create.bind(navigator.credentials);
+            document.addEventListener(resEventName, function(e) {
+                let parsed;
+                try {
+                    parsed = typeof e.detail === 'string' ? JSON.parse(e.detail) : null;
+                } catch (_) { return; }
+                if (!parsed || !parsed.reqId) return;
 
-                window.__archWebAuthnResolve = function(reqId, result) {
-                    const entry = pending.get(reqId);
-                    if (!entry) return;
-                    pending.delete(reqId);
+                const entry = pending.get(parsed.reqId);
+                if (!entry) return;
+                pending.delete(parsed.reqId);
 
-                    if (result.fallback) {
-                        const fn = entry.kind === 'create' ? origCreate : origGet;
-                        fn(entry.rawOptions).then(entry.resolve, entry.reject);
-                        return;
+                const result = parsed.result || {};
+                if (result.fallback) {
+                    const fn = entry.kind === 'create' ? origCreate : origGet;
+                    fn(entry.rawOptions).then(entry.resolve, entry.reject);
+                    return;
+                }
+                if (result.error) {
+                    entry.reject(new DOMException(result.error, result.errorName || 'NotAllowedError'));
+                    return;
+                }
+                try {
+                    const p = result.payload;
+                    const rawId = fromB64Url(p.rawId);
+                    const resp = p.response || {};
+                    const clientDataJSON = fromB64Url(resp.clientDataJSON);
+
+                    if (entry.kind === 'create') {
+                        const attestationObject = fromB64Url(resp.attestationObject);
+                        const authenticatorData = fromB64Url(resp.authenticatorData);
+                        const publicKey = fromB64Url(resp.publicKey);
+                        const transports = resp.transports || ['internal', 'hybrid'];
+                        const cred = {
+                            id: p.id,
+                            rawId,
+                            type: 'public-key',
+                            authenticatorAttachment: p.authenticatorAttachment || 'platform',
+                            response: {
+                                clientDataJSON,
+                                attestationObject,
+                                getTransports: () => transports,
+                                getAuthenticatorData: () => authenticatorData,
+                                getPublicKey: () => publicKey,
+                                getPublicKeyAlgorithm: () => resp.publicKeyAlgorithm ?? -7
+                            },
+                            getClientExtensionResults: () => ({}),
+                            toJSON: () => p
+                        };
+                        entry.resolve(cred);
+                    } else {
+                        const authenticatorData = fromB64Url(resp.authenticatorData);
+                        const signature = fromB64Url(resp.signature);
+                        const userHandle = resp.userHandle ? fromB64Url(resp.userHandle) : null;
+                        const cred = {
+                            id: p.id,
+                            rawId,
+                            type: 'public-key',
+                            authenticatorAttachment: p.authenticatorAttachment || 'platform',
+                            response: {
+                                clientDataJSON,
+                                authenticatorData,
+                                signature,
+                                userHandle
+                            },
+                            getClientExtensionResults: () => ({}),
+                            toJSON: () => p
+                        };
+                        entry.resolve(cred);
                     }
-                    if (result.error) {
-                        entry.reject(new DOMException(result.error, result.errorName || 'NotAllowedError'));
-                        return;
-                    }
+                } catch (err) {
+                    entry.reject(new DOMException(String(err), 'OperationError'));
+                }
+            });
+
+            const wrappedCreate = function create(options) {
+                if (!options || !options.publicKey) {
+                    return origCreate(options);
+                }
+                const pk = options.publicKey;
+                const reqId = 'wa-' + (reqSeq++) + '-' + Date.now();
+                return new Promise((resolve, reject) => {
+                    pending.set(reqId, { kind: 'create', rawOptions: options, resolve, reject });
                     try {
-                        const p = result.payload;
-                        const rawId = fromB64Url(p.rawId);
-                        const resp = p.response || {};
-                        const clientDataJSON = fromB64Url(resp.clientDataJSON);
-
-                        if (entry.kind === 'create') {
-                            const attestationObject = fromB64Url(resp.attestationObject);
-                            const authenticatorData = fromB64Url(resp.authenticatorData);
-                            const publicKey = fromB64Url(resp.publicKey);
-                            const transports = resp.transports || ['internal', 'hybrid'];
-                            const cred = {
-                                id: p.id,
-                                rawId,
-                                type: 'public-key',
-                                authenticatorAttachment: p.authenticatorAttachment || 'platform',
-                                response: {
-                                    clientDataJSON,
-                                    attestationObject,
-                                    getTransports: () => transports,
-                                    getAuthenticatorData: () => authenticatorData,
-                                    getPublicKey: () => publicKey,
-                                    getPublicKeyAlgorithm: () => resp.publicKeyAlgorithm ?? -7
-                                },
-                                getClientExtensionResults: () => ({}),
-                                toJSON: () => p
-                            };
-                            entry.resolve(cred);
-                        } else {
-                            const authenticatorData = fromB64Url(resp.authenticatorData);
-                            const signature = fromB64Url(resp.signature);
-                            const userHandle = resp.userHandle ? fromB64Url(resp.userHandle) : null;
-                            const cred = {
-                                id: p.id,
-                                rawId,
-                                type: 'public-key',
-                                authenticatorAttachment: p.authenticatorAttachment || 'platform',
-                                response: {
-                                    clientDataJSON,
-                                    authenticatorData,
-                                    signature,
-                                    userHandle
-                                },
-                                getClientExtensionResults: () => ({}),
-                                toJSON: () => p
-                            };
-                            entry.resolve(cred);
-                        }
-                    } catch (e) {
-                        entry.reject(new DOMException(String(e), 'OperationError'));
-                    }
-                };
-
-                navigator.credentials.create = function(options) {
-                    if (!options || !options.publicKey) {
-                        return origCreate(options);
-                    }
-                    const pk = options.publicKey;
-                    const reqId = 'wa-' + (reqSeq++) + '-' + Date.now();
-                    return new Promise((resolve, reject) => {
-                        pending.set(reqId, { kind: 'create', rawOptions: options, resolve, reject });
-                        try {
-                            window.webkit.messageHandlers.archWebAuthn.postMessage({
+                        document.dispatchEvent(new CustomEvent(reqEventName, {
+                            detail: JSON.stringify({
                                 action: 'create',
                                 requestId: reqId,
                                 origin: window.location.origin,
@@ -584,56 +606,111 @@ public enum WebAuthnBridge {
                                 userId: pk.user ? toB64Url(pk.user.id) : '',
                                 userName: (pk.user && pk.user.name) || '',
                                 userDisplayName: (pk.user && pk.user.displayName) || ''
-                            });
-                        } catch (err) {
-                            pending.delete(reqId);
-                            origCreate(options).then(resolve, reject);
-                        }
-                    });
-                };
+                            })
+                        }));
+                    } catch (err) {
+                        pending.delete(reqId);
+                        origCreate(options).then(resolve, reject);
+                    }
+                });
+            };
 
-                navigator.credentials.get = function(options) {
-                    if (!options || !options.publicKey) {
-                        return origGet(options);
-                    }
-                    // Skip silent conditional mediation probes so autofill dropdowns don't pop modal sheets unexpectedly
-                    if (options.mediation === 'conditional') {
-                        return origGet(options);
-                    }
-                    const pk = options.publicKey;
-                    const reqId = 'wa-' + (reqSeq++) + '-' + Date.now();
-                    const allowIds = Array.isArray(pk.allowCredentials)
-                        ? pk.allowCredentials.map(c => toB64Url(c.id)).filter(Boolean)
-                        : [];
-                    return new Promise((resolve, reject) => {
-                        pending.set(reqId, { kind: 'get', rawOptions: options, resolve, reject });
-                        try {
-                            window.webkit.messageHandlers.archWebAuthn.postMessage({
+            const wrappedGet = function get(options) {
+                if (!options || !options.publicKey) {
+                    return origGet(options);
+                }
+                if (options.mediation === 'conditional') {
+                    return origGet(options);
+                }
+                const pk = options.publicKey;
+                const reqId = 'wa-' + (reqSeq++) + '-' + Date.now();
+                const allowIds = Array.isArray(pk.allowCredentials)
+                    ? pk.allowCredentials.map(c => toB64Url(c.id)).filter(Boolean)
+                    : [];
+                return new Promise((resolve, reject) => {
+                    pending.set(reqId, { kind: 'get', rawOptions: options, resolve, reject });
+                    try {
+                        document.dispatchEvent(new CustomEvent(reqEventName, {
+                            detail: JSON.stringify({
                                 action: 'get',
                                 requestId: reqId,
                                 origin: window.location.origin,
                                 rpId: pk.rpId || window.location.hostname,
                                 challenge: toB64Url(pk.challenge),
                                 allowCredentials: allowIds
-                            });
-                        } catch (err) {
-                            pending.delete(reqId);
-                            origGet(options).then(resolve, reject);
-                        }
-                    });
-                };
+                            })
+                        }));
+                    } catch (err) {
+                        pending.delete(reqId);
+                        origGet(options).then(resolve, reject);
+                    }
+                });
+            };
 
-                if (window.PublicKeyCredential) {
+            try {
+                Object.defineProperty(wrappedCreate, 'toString', { value: () => 'function create() { [native code] }' });
+                Object.defineProperty(wrappedGet, 'toString', { value: () => 'function get() { [native code] }' });
+            } catch (_) {}
+
+            navigator.credentials.create = wrappedCreate;
+            navigator.credentials.get = wrappedGet;
+
+            if (window.PublicKeyCredential) {
+                try {
+                    const uvpa = () => Promise.resolve(true);
+                    const cma = () => Promise.resolve(false);
+                    Object.defineProperty(uvpa, 'toString', { value: () => 'function isUserVerifyingPlatformAuthenticatorAvailable() { [native code] }' });
+                    Object.defineProperty(cma, 'toString', { value: () => 'function isConditionalMediationAvailable() { [native code] }' });
+                    window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = uvpa;
+                    window.PublicKeyCredential.isConditionalMediationAvailable = cma;
+                } catch (_) {}
+            }
+        })();
+        """
+    }
+
+    /// Runs 100% inside `WKContentWorld.defaultClient` (completely invisible to page JS):
+    /// - Relays WebAuthn requests/responses between `.page` CustomEvents and `archWebAuthn`
+    /// - Provides `__archFillCredentials` for Bitwarden autofill
+    /// - Observes form `submit` events to offer saving new passwords via `archAutofill`
+    public static func clientWorldVaultScriptSource(
+        passkeyEnabled: Bool,
+        promptSavePasswords: Bool,
+        channelToken: String
+    ) -> String {
+        let passkeyFlag = passkeyEnabled ? "true" : "false"
+        let saveFlag = promptSavePasswords ? "true" : "false"
+        let reqEvent = "__wa_req_\(channelToken)"
+        let resEvent = "__wa_res_\(channelToken)"
+
+        return """
+        (function() {
+            if (window.__archVaultClientInstalled) return;
+            window.__archVaultClientInstalled = true;
+
+            const reqEventName = "\(reqEvent)";
+            const resEventName = "\(resEvent)";
+
+            if (\(passkeyFlag)) {
+                document.addEventListener(reqEventName, (e) => {
                     try {
-                        window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(true);
-                        window.PublicKeyCredential.isConditionalMediationAvailable = () => Promise.resolve(false);
+                        const msg = typeof e.detail === 'string' ? JSON.parse(e.detail) : null;
+                        if (msg && msg.requestId) {
+                            window.webkit?.messageHandlers?.archWebAuthn?.postMessage(msg);
+                        }
                     } catch (_) {}
-                }
+                });
+
+                window.__archWebAuthnResolve = function(reqId, result) {
+                    try {
+                        document.dispatchEvent(new CustomEvent(resEventName, {
+                            detail: JSON.stringify({ reqId, result })
+                        }));
+                    } catch (_) {}
+                };
             }
 
-            // =================================================================
-            // 2. Password Autofill & Submission Save Detector
-            // =================================================================
+            // Password Autofill (operates directly on shared DOM from isolated client world)
             function setNativeInputValue(el, value) {
                 if (!el) return;
                 const proto = el instanceof HTMLInputElement ? HTMLInputElement.prototype : Object.getPrototypeOf(el);

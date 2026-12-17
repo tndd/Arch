@@ -170,6 +170,7 @@ public final class BrowserStore {
     public var spiSafeModeRevision: Int = 0
     public var siteZoomLevels: [String: Double]
     public var compiledRuleCount: Int = 0
+    public var isSystemDarkMode: Bool = BrowserStore.detectSystemDarkMode()
 
     // Bitwarden Vault runtime state (never persisted in state.json)
     public var bitwardenStatus: BitwardenCLIStatus?
@@ -221,6 +222,8 @@ public final class BrowserStore {
     private var historySaveWorkItem: DispatchWorkItem?
     @ObservationIgnored
     private var toastWorkItem: DispatchWorkItem?
+    @ObservationIgnored
+    private var appearanceObserver: NSObjectProtocol?
 
     public init(stateFileURL: URL? = nil, enableWebKitCompilation: Bool = true) {
         let resolvedURL = stateFileURL ?? Self.defaultStateFileURL()
@@ -275,6 +278,36 @@ public final class BrowserStore {
                 await self?.refreshBitwardenStatus()
             }
             startIdleSleepMonitor()
+            startSystemAppearanceObserver()
+        }
+    }
+
+    private static func detectSystemDarkMode() -> Bool {
+        if let app = NSApp {
+            return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+    }
+
+    private func startSystemAppearanceObserver() {
+        refreshSystemDarkMode()
+        appearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Allow NSApp.effectiveAppearance a brief tick to settle after theme change
+                try? await Task.sleep(for: .milliseconds(80))
+                self?.refreshSystemDarkMode()
+            }
+        }
+    }
+
+    public func refreshSystemDarkMode() {
+        let nowDark = Self.detectSystemDarkMode()
+        if isSystemDarkMode != nowDark {
+            isSystemDarkMode = nowDark
         }
     }
 
@@ -620,6 +653,7 @@ public final class BrowserStore {
                 } else {
                     spaces[sIdx].activeTabID = nil
                 }
+                resumeActiveTabIfNeeded()
             }
             showToast("Unloaded pinned tab")
             scheduleSave()
@@ -646,8 +680,16 @@ public final class BrowserStore {
                 let nextIdx = min(tIdx, spaces[sIdx].tabs.count - 1)
                 spaces[sIdx].activeTabID = spaces[sIdx].tabs[nextIdx].id
             }
+            resumeActiveTabIfNeeded()
         }
         scheduleSave()
+    }
+
+    private func resumeActiveTabIfNeeded() {
+        guard let id = activeTab?.id else { return }
+        touchLastAccessed(tabID: id, at: Date())
+        managedTabs[id]?.setMediaPlaybackSuspended(false)
+        managedTabs[id]?.setBackgroundPowerState(false, settings: experimentalSettings)
     }
 
     public func closeTab(_ tabID: UUID) {
@@ -975,11 +1017,11 @@ public final class BrowserStore {
     // MARK: - Navigation & DRM Handoff
 
     public func goBack() {
-        activeManagedTab?.webView.goBack()
+        activeManagedTab?.goBack()
     }
 
     public func goForward() {
-        activeManagedTab?.webView.goForward()
+        activeManagedTab?.goForward()
     }
 
     public func reloadOrStop() {
@@ -987,7 +1029,7 @@ public final class BrowserStore {
         if managed.runtime.isLoading {
             managed.webView.stopLoading()
         } else {
-            managed.webView.reload()
+            managed.reload()
         }
     }
 
@@ -1089,6 +1131,7 @@ public final class BrowserStore {
         if activeSpaceID == spaceID {
             if let fallback = activeSpaces.first {
                 activeSpaceID = fallback.id
+                resumeActiveTabIfNeeded()
             }
         }
         scheduleSave()
@@ -1102,9 +1145,15 @@ public final class BrowserStore {
         spaces[idx].archivedAt = nil
         if activate {
             activeSpaceID = spaceID
+            resumeActiveTabIfNeeded()
         }
         scheduleSave()
         showToast("Restored space \"\(spaces[idx].name)\"")
+    }
+
+    public func toggleActiveSpacePinnedCollapsed() {
+        spaces[activeSpaceIndex].isPinnedSectionCollapsed.toggle()
+        scheduleSave()
     }
 
     public func moveSpace(_ spaceID: UUID, offset: Int) {
@@ -1167,6 +1216,7 @@ public final class BrowserStore {
         spaces.remove(at: idx)
         if activeSpaceID == spaceID {
             activeSpaceID = activeSpaces.first?.id ?? spaces[0].id
+            resumeActiveTabIfNeeded()
         }
         scheduleSave()
     }
@@ -1246,11 +1296,15 @@ public final class BrowserStore {
             )
         }
         if reloadActive {
-            activeManagedTab?.webView.reload()
+            activeManagedTab?.reload()
         }
     }
 
     // MARK: - Dark Mode Controls (Live update without reload!)
+
+    public var isDarkModeActiveForCurrentSite: Bool {
+        darkModeSettings.effectiveConfig(forHost: activeHost).isActive(systemIsDark: isSystemDarkMode)
+    }
 
     public func updateDarkModeGlobal(_ mutate: (inout DarkModeSiteConfig) -> Void) {
         mutate(&darkModeSettings.global)
@@ -1270,6 +1324,14 @@ public final class BrowserStore {
         scheduleSave()
     }
 
+    public func setDarkModeActivationForCurrentContext(_ activation: DarkModeActivation) {
+        if let host = activeHost, darkModeSettings.hasOverride(forHost: host) {
+            updateDarkModeForCurrentSite { $0.activation = activation }
+        } else {
+            updateDarkModeGlobal { $0.activation = activation }
+        }
+    }
+
     public func resetDarkModeOverrideForCurrentSite() {
         guard let host = activeHost else { return }
         darkModeSettings.siteOverrides.removeValue(forKey: host)
@@ -1279,13 +1341,22 @@ public final class BrowserStore {
     }
 
     public func toggleDarkModeQuick() {
+        let nextActivation: (DarkModeActivation) -> DarkModeActivation = { current in
+            switch current {
+            case .off: return .auto
+            case .auto: return .on
+            case .on: return .off
+            }
+        }
         if let host = activeHost, darkModeSettings.hasOverride(forHost: host) {
-            updateDarkModeForCurrentSite { $0.isEnabled.toggle() }
-            let enabled = darkModeSettings.effectiveConfig(forHost: host).isEnabled
-            showToast(enabled ? "Dark Mode ON (\(host))" : "Dark Mode OFF (\(host))")
+            updateDarkModeForCurrentSite { $0.activation = nextActivation($0.activation) }
+            let mode = darkModeSettings.effectiveConfig(forHost: host).activation
+            showToast("Dark Mode: \(mode.rawValue) (\(host))")
         } else {
-            updateDarkModeGlobal { $0.isEnabled.toggle() }
-            showToast(darkModeSettings.global.isEnabled ? "Dark Mode ON" : "Dark Mode OFF")
+            updateDarkModeGlobal { $0.activation = nextActivation($0.activation) }
+            let mode = darkModeSettings.global.activation
+            let suffix = mode == .auto ? " (Follow System)" : ""
+            showToast("Dark Mode: \(mode.rawValue)\(suffix)")
         }
     }
 
@@ -1386,8 +1457,7 @@ public final class BrowserStore {
             // Wait briefly for SPA hydration before sampling text
             try? await Task.sleep(for: .milliseconds(450))
             guard let self, let liveManaged = self.managedTabs[tabID] else { return }
-            guard let raw = try? await liveManaged.webView.evaluateJavaScript(PageTranslationEngine.sampleTextForDetectionJS),
-                  let sample = raw as? String,
+            guard let sample = try? await liveManaged.evaluateJSInClientWorld(PageTranslationEngine.sampleTextForDetectionJS),
                   let detected = PageTranslationEngine.detectLanguageCode(fromText: sample) else {
                 self.tabDetectedLanguages.removeValue(forKey: tabID)
                 return
@@ -1454,8 +1524,8 @@ public final class BrowserStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let rawResult = try await managed.webView.evaluateJavaScript(PageTranslationEngine.extractSegmentsJS)
-                guard let jsonString = rawResult as? String,
+                let jsonString = try await managed.evaluateJSInClientWorld(PageTranslationEngine.extractSegmentsJS)
+                guard let jsonString,
                       let data = jsonString.data(using: .utf8),
                       let segments = try? JSONDecoder().decode([ExtractedTextSegment].self, from: data),
                       !segments.isEmpty else {
@@ -1537,7 +1607,7 @@ public final class BrowserStore {
 
                 let patchJS = PageTranslationEngine.applyTranslationsJS(pairs)
                 if !patchJS.isEmpty {
-                    _ = try? await managed.webView.evaluateJavaScript(patchJS)
+                    _ = try? await managed.evaluateJSInClientWorld(patchJS)
                 }
 
                 translatedCount += pairs.count
@@ -1564,7 +1634,12 @@ public final class BrowserStore {
 
     public func restoreOriginalActiveTab() {
         guard let tab = activeTab, let managed = managedTabs[tab.id] else { return }
-        managed.webView.evaluateJavaScript(PageTranslationEngine.restoreOriginalJS, completionHandler: nil)
+        managed.webView.evaluateJavaScript(
+            PageTranslationEngine.restoreOriginalJS,
+            in: nil,
+            in: .defaultClient,
+            completionHandler: nil
+        )
         tabTranslationStates[tab.id] = .idle
         showToast("Restored original text")
     }

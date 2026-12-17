@@ -503,6 +503,84 @@ struct ArchCheck {
         }
         check("SecureClipboard sets ConcealedType/TransientType pasteboard flags and key.fill SF Symbol exists", clipboardOK)
 
+        // 16. DarkModeActivation Auto (Follow System) CSS generation & legacy JSON migration
+        let darkAutoOK: Bool = {
+            let autoCfg = DarkModeSiteConfig(activation: .auto, strategy: .dynamic)
+            let autoCSS = DarkModeEngine.buildCSS(for: autoCfg)
+            let hasMediaQuery = autoCSS.contains("@media (prefers-color-scheme: dark)")
+            let activeDark = autoCfg.isActive(systemIsDark: true) == true
+            let inactiveLight = autoCfg.isActive(systemIsDark: false) == false
+
+            let legacyJSON = #"{"isEnabled":true,"strategy":"Dynamic","brightness":95,"contrast":105,"sepia":0,"grayscale":0,"customCSS":""}"#
+            let migrated = try? JSONDecoder().decode(DarkModeSiteConfig.self, from: Data(legacyJSON.utf8))
+            let migratedOK = migrated?.activation == .on && migrated?.brightness == 95
+
+            return hasMediaQuery && activeDark && inactiveLight && migratedOK
+        }()
+        check("DarkModeActivation.auto wraps CSS in prefers-color-scheme:dark and migrates legacy JSON", darkAutoOK)
+
+        // 17. Space collapsible Pinned section persistence & orderedVisibleTabs filtering
+        let spaceCollapseOK = await MainActor.run { () -> Bool in
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-collapse-\(UUID().uuidString)", isDirectory: true)
+            let stateURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            let pinnedTab = store.openTab(url: URL(string: "https://apple.com")!, isPinned: true)
+            let todayTab = store.openTab(url: URL(string: "https://example.com")!, isPinned: false)
+            let visibleBefore = store.activeSpace.orderedVisibleTabs.map(\.id)
+            store.toggleActiveSpacePinnedCollapsed()
+            let visibleAfter = store.activeSpace.orderedVisibleTabs.map(\.id)
+            store.saveImmediately()
+            let reloaded = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            return visibleBefore.contains(pinnedTab.id)
+                && !visibleAfter.contains(pinnedTab.id)
+                && visibleAfter.contains(todayTab.id)
+                && reloaded.activeSpace.isPinnedSectionCollapsed == true
+        }
+        check("Space.isPinnedSectionCollapsed hides pinned tabs from orderedVisibleTabs and persists", spaceCollapseOK)
+
+        // 18. Isolated WKContentWorld.defaultClient stealth check & suspended WKWebView reload safety
+        let (stealthOK, suspendedReloadOK) = await Task { @MainActor () -> (Bool, Bool) in
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-stealth-\(UUID().uuidString)", isDirectory: true)
+            let stateURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            let tab = BrowserTab(title: "Stealth Test", urlString: "")
+            store.spaces[store.activeSpaceIndex].tabs.append(tab)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            var didFinish = false
+            managed.onDidFinishLoad = { _, _ in didFinish = true }
+            managed.webView.loadHTMLString("<html><body><input type='email'><input type='password'></body></html>", baseURL: URL(string: "https://accounts.google.com"))
+            let deadline = Date().addingTimeInterval(2.0)
+            while !didFinish && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+
+            let pageProbe = try? await managed.evaluateJSInPageWorld(
+                "JSON.stringify({ webkit: typeof window.webkit, archGlobals: Object.keys(window).filter(k => k.startsWith('__arch')).length, customUA: navigator.userAgent })"
+            )
+            let stealth = (pageProbe?.contains("\"webkit\":\"undefined\"") == true)
+                && (pageProbe?.contains("\"archGlobals\":0") == true)
+                && (pageProbe?.contains("Safari/605.1.15") == true)
+                && (managed.webView.customUserAgent ?? "").isEmpty
+            if !stealth {
+                print("    [DEBUG] pageProbe = \(pageProbe ?? "nil")")
+            }
+
+            // Suspend page and ensure ManagedWebTab.reload() resumes cleanly instead of throwing NSInternalInconsistencyException
+            let didSuspend = await WebKitSPI.suspendPage(managed.webView)
+            managed.reload()
+            try? await Task.sleep(for: .milliseconds(250))
+            let resumed = !WebKitSPI.isPageSuspended(managed.webView)
+            return (stealth, didSuspend && resumed)
+        }.value
+        check("ManagedWebTab hides window.webkit & __arch* globals from .page world with native Safari UA", stealthOK)
+        check("ManagedWebTab.reload() safely resumes a suspended WKWebView instead of crashing", suspendedReloadOK)
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

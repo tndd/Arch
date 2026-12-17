@@ -394,40 +394,50 @@ public enum AdBlockEngine {
         )
     }
 
-    /// Generates an aggressive uBlock-inspired script:
-    /// 1) On YouTube: prunes adPlacements/playerAds/adSlots from fetch/XHR/ytInitialPlayerResponse
-    ///    AND guards the <video> player with instant mute+seek+skip fallback & cosmetic hiding.
-    /// 2) On all sites: applies cosmetic filters & reports blocked count back to Swift.
+    /// Legacy combined script wrapper (retained for unit tests). Live tabs use the world-isolated
+    /// `youtubePageUserScriptSource` (`.page`) + `generalCosmeticClientScriptSource` (`.defaultClient`)
+    /// so `window.webkit.messageHandlers` is never exposed to websites.
     public static func cosmeticUserScriptSource(settings: AdBlockSettings, compiled: CompiledAdBlockRules) -> String {
-        guard settings.isEnabled else {
+        guard settings.isEnabled else { return "" }
+        let yt = youtubePageUserScriptSource(settings: settings, eventChannel: "arch-adblock-yt")
+        let general = generalCosmeticClientScriptSource(settings: settings, compiled: compiled, eventChannel: "arch-adblock-yt")
+        return yt + "\n" + general
+    }
+
+    /// Runs in `.page` world ONLY on `youtube.com` / `youtu.be` (returns immediately on line 1 for all other sites).
+    /// Never accesses `window.webkit`; forwards blocked counts to `.defaultClient` via a private `CustomEvent`.
+    public static func youtubePageUserScriptSource(settings: AdBlockSettings, eventChannel: String) -> String {
+        guard settings.isEnabled, settings.blockAds else {
             return ""
         }
 
         let disabledArray = Array(settings.disabledDomains).sorted()
         let disabledJSON = encodeJSON(disabledArray)
-        let selectorsJSON = encodeJSON(compiled.cosmeticSelectors)
-        let domainSelectorsJSON = encodeJSON(compiled.domainCosmeticSelectors)
-        let blockAdsBool = settings.blockAds ? "true" : "false"
+        let channelJSON = encodeJSON(eventChannel)
 
         return """
         (function() {
-            const disabledDomains = new Set(\(disabledJSON));
             const host = (window.location.hostname || '').toLowerCase().replace(/^www\\./, '');
-            if (!host || disabledDomains.has(host)) return;
+            const isYouTube = (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be');
+            if (!isYouTube) return;
+            const disabledDomains = new Set(\(disabledJSON));
+            if (disabledDomains.has(host)) return;
 
+            const eventChannel = \(channelJSON);
             let blockedCount = 0;
             function reportBlocked(delta) {
                 if (delta <= 0) return;
                 blockedCount += delta;
                 try {
-                    window.webkit?.messageHandlers?.archAdBlock?.postMessage({ blocked: blockedCount });
+                    document.dispatchEvent(new CustomEvent(eventChannel, {
+                        detail: JSON.stringify({ blocked: blockedCount })
+                    }));
                 } catch (_) {}
             }
 
             // =================================================================
             // Layer 2 & 3: YouTube uBlock Origin 2026-parity Anti-Stall + JSON Prune + Instant Ad Guard
             // =================================================================
-            const isYouTube = \(blockAdsBool) && (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be');
             if (isYouTube) {
                 // Disguise wrapped builtins so YouTube integrity checks still see [native code]
                 const nativeToStringMap = new WeakMap();
@@ -1032,6 +1042,56 @@ public enum AdBlockEngine {
                 // .adsbygoogle, .ad-banner) are never given inline `display: none` styles.
                 return;
             }
+        })();
+        """
+    }
+
+    /// Runs 100% in `WKContentWorld.defaultClient` (completely invisible to page JS).
+    /// Relays YouTube blocked counts from `eventChannel` and applies generic cosmetic filters on non-YouTube pages.
+    public static func generalCosmeticClientScriptSource(
+        settings: AdBlockSettings,
+        compiled: CompiledAdBlockRules,
+        eventChannel: String
+    ) -> String {
+        guard settings.isEnabled else {
+            return ""
+        }
+
+        let disabledArray = Array(settings.disabledDomains).sorted()
+        let disabledJSON = encodeJSON(disabledArray)
+        let selectorsJSON = encodeJSON(compiled.cosmeticSelectors)
+        let domainSelectorsJSON = encodeJSON(compiled.domainCosmeticSelectors)
+        let channelJSON = encodeJSON(eventChannel)
+
+        return """
+        (function() {
+            const disabledDomains = new Set(\(disabledJSON));
+            const host = (window.location.hostname || '').toLowerCase().replace(/^www\\./, '');
+            if (!host || disabledDomains.has(host)) return;
+
+            let blockedCount = 0;
+            function reportBlocked(delta) {
+                if (delta <= 0) return;
+                blockedCount += delta;
+                try {
+                    window.webkit?.messageHandlers?.archAdBlock?.postMessage({ blocked: blockedCount });
+                } catch (_) {}
+            }
+
+            // Relay YouTube ad-block telemetry from .page without exposing window.webkit to .page
+            const eventChannel = \(channelJSON);
+            document.addEventListener(eventChannel, (e) => {
+                try {
+                    const parsed = typeof e.detail === 'string' ? JSON.parse(e.detail) : null;
+                    if (parsed && typeof parsed.blocked === 'number') {
+                        blockedCount = Math.max(blockedCount, parsed.blocked);
+                        window.webkit?.messageHandlers?.archAdBlock?.postMessage({ blocked: blockedCount });
+                    }
+                } catch (_) {}
+            });
+
+            const isYouTube = (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be');
+            if (isYouTube) return;
 
             // =================================================================
             // General Cosmetic Filter Engine

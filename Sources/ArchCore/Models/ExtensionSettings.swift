@@ -56,8 +56,16 @@ public enum DarkModeStrategy: String, Codable, CaseIterable, Identifiable, Senda
     }
 }
 
+public enum DarkModeActivation: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off = "Off"
+    case auto = "Auto"
+    case on = "On"
+
+    public var id: String { rawValue }
+}
+
 public struct DarkModeSiteConfig: Codable, Equatable, Sendable {
-    public var isEnabled: Bool
+    public var activation: DarkModeActivation
     public var strategy: DarkModeStrategy
     /// 50...150 (100 = default)
     public var brightness: Double
@@ -69,8 +77,23 @@ public struct DarkModeSiteConfig: Codable, Equatable, Sendable {
     public var grayscale: Double
     public var customCSS: String
 
+    /// Backward-compatible convenience: true whenever activation is `.on` or `.auto`.
+    public var isEnabled: Bool {
+        get { activation != .off }
+        set { activation = newValue ? .on : .off }
+    }
+
+    /// Returns whether Dark Mode CSS should visually apply given the current macOS system appearance.
+    public func isActive(systemIsDark: Bool) -> Bool {
+        switch activation {
+        case .off: return false
+        case .auto: return systemIsDark
+        case .on: return true
+        }
+    }
+
     public init(
-        isEnabled: Bool = false,
+        activation: DarkModeActivation = .off,
         strategy: DarkModeStrategy = .dynamic,
         brightness: Double = 100,
         contrast: Double = 100,
@@ -78,13 +101,65 @@ public struct DarkModeSiteConfig: Codable, Equatable, Sendable {
         grayscale: Double = 0,
         customCSS: String = ""
     ) {
-        self.isEnabled = isEnabled
+        self.activation = activation
         self.strategy = strategy
         self.brightness = brightness
         self.contrast = contrast
         self.sepia = sepia
         self.grayscale = grayscale
         self.customCSS = customCSS
+    }
+
+    public init(
+        isEnabled: Bool,
+        strategy: DarkModeStrategy = .dynamic,
+        brightness: Double = 100,
+        contrast: Double = 100,
+        sepia: Double = 0,
+        grayscale: Double = 0,
+        customCSS: String = ""
+    ) {
+        self.init(
+            activation: isEnabled ? .on : .off,
+            strategy: strategy,
+            brightness: brightness,
+            contrast: contrast,
+            sepia: sepia,
+            grayscale: grayscale,
+            customCSS: customCSS
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case activation, isEnabled, strategy, brightness, contrast, sepia, grayscale, customCSS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let decodedActivation = try c.decodeIfPresent(DarkModeActivation.self, forKey: .activation) {
+            self.activation = decodedActivation
+        } else {
+            let legacyEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+            self.activation = legacyEnabled ? .on : .off
+        }
+        self.strategy = try c.decodeIfPresent(DarkModeStrategy.self, forKey: .strategy) ?? .dynamic
+        self.brightness = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 100
+        self.contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 100
+        self.sepia = try c.decodeIfPresent(Double.self, forKey: .sepia) ?? 0
+        self.grayscale = try c.decodeIfPresent(Double.self, forKey: .grayscale) ?? 0
+        self.customCSS = try c.decodeIfPresent(String.self, forKey: .customCSS) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(activation, forKey: .activation)
+        try c.encode(activation != .off, forKey: .isEnabled)
+        try c.encode(strategy, forKey: .strategy)
+        try c.encode(brightness, forKey: .brightness)
+        try c.encode(contrast, forKey: .contrast)
+        try c.encode(sepia, forKey: .sepia)
+        try c.encode(grayscale, forKey: .grayscale)
+        try c.encode(customCSS, forKey: .customCSS)
     }
 }
 

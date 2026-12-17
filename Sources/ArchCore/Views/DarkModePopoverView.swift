@@ -38,18 +38,51 @@ public struct DarkModePopoverView: View {
         }
     }
 
+    private var isVisuallyActive: Bool {
+        currentConfig.isActive(systemIsDark: store.isSystemDarkMode)
+    }
+
+    private var activationSummary: String {
+        switch currentConfig.activation {
+        case .off:
+            return "Forced Dark Mode is off"
+        case .auto:
+            return store.isSystemDarkMode
+                ? "Follows macOS appearance — active (System Dark)"
+                : "Follows macOS appearance — paused (System Light)"
+        case .on:
+            return "Always active regardless of macOS appearance"
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Forced Dark Mode", systemImage: currentConfig.isEnabled ? "moon.fill" : "moon")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label(
+                        "Forced Dark Mode",
+                        systemImage: currentConfig.activation == .auto
+                            ? "circle.lefthalf.filled"
+                            : (isVisuallyActive ? "moon.fill" : "moon")
+                    )
                     .font(.headline)
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { currentConfig.isEnabled },
-                    set: { value in mutateCurrent { $0.isEnabled = value } }
-                ))
+                    Spacer()
+                }
+
+                Picker("Activation", selection: Binding(
+                    get: { currentConfig.activation },
+                    set: { value in mutateCurrent { $0.activation = value } }
+                )) {
+                    ForEach(DarkModeActivation.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
                 .labelsHidden()
-                .toggleStyle(.switch)
+
+                Text(activationSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if let host = activeHost {

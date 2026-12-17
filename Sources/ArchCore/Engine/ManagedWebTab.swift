@@ -47,6 +47,9 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public var onCredentialsSubmitted: ((String, String, String, String, String) -> Void)?
 
     private var observations: [NSKeyValueObservation] = []
+    /// Per-tab random token for `.page` <-> `.defaultClient` CustomEvent channels
+    /// so zero `window.webkit.messageHandlers` or `window.__arch*` globals are ever exposed to websites.
+    private let bridgeChannelToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
     public init(
         tab: BrowserTab,
@@ -80,10 +83,11 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         config.userContentController = controller
 
         self.webView = WKWebView(frame: .zero, configuration: config)
-        self.webView.customUserAgent = MediaCompatibility.safariCompatibleUserAgent
+        // Rely on `config.applicationNameForUserAgent` (native WebKit Safari UA) instead of overriding
+        // `customUserAgent` so HTTP headers, navigator.userAgent, and workers match real macOS Safari 100%.
         self.webView.allowsBackForwardNavigationGestures = true
         self.webView.allowsMagnification = true
-        self.webView.isInspectable = true
+        self.webView.isInspectable = false
         // Keep WKWebView opaque (drawsBackground = true) so WindowServer can occlusion-cull
         // behind the web viewport instead of alpha-blending the entire screen every frame.
         self.webView.underPageBackgroundColor = .windowBackgroundColor
@@ -93,11 +97,14 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
 
+        // Register ALL script message handlers exclusively in `WKContentWorld.defaultClient`
+        // so `window.webkit` stays strictly `undefined` in `.page` (matching real Safari and
+        // preventing Google Sign-In / OAuth "This browser or app may not be secure" errors).
         let weakHandler = WeakScriptMessageHandler(self)
-        controller.add(weakHandler, name: "archAdBlock")
-        controller.add(weakHandler, name: "archFavicon")
-        controller.add(weakHandler, name: "archWebAuthn")
-        controller.add(weakHandler, name: "archAutofill")
+        controller.add(weakHandler, contentWorld: .defaultClient, name: "archAdBlock")
+        controller.add(weakHandler, contentWorld: .defaultClient, name: "archFavicon")
+        controller.add(weakHandler, contentWorld: .defaultClient, name: "archWebAuthn")
+        controller.add(weakHandler, contentWorld: .defaultClient, name: "archAutofill")
 
         updateUserScripts(
             adBlockSettings: adBlockSettings,
@@ -124,16 +131,36 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAdBlock")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archFavicon")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archWebAuthn")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAutofill")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAdBlock", contentWorld: .defaultClient)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archFavicon", contentWorld: .defaultClient)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archWebAuthn", contentWorld: .defaultClient)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAutofill", contentWorld: .defaultClient)
         webView.removeFromSuperview()
     }
 
     public func load(url: URL) {
         runtime.blockedCount = 0
-        webView.load(URLRequest(url: url))
+        WebKitSPI.ensureResumed(webView) { [weak self] in
+            self?.webView.load(URLRequest(url: url))
+        }
+    }
+
+    public func reload() {
+        WebKitSPI.ensureResumed(webView) { [weak self] in
+            self?.webView.reload()
+        }
+    }
+
+    public func goBack() {
+        WebKitSPI.ensureResumed(webView) { [weak self] in
+            self?.webView.goBack()
+        }
+    }
+
+    public func goForward() {
+        WebKitSPI.ensureResumed(webView) { [weak self] in
+            self?.webView.goForward()
+        }
     }
 
     public func updateContentRules(
@@ -168,53 +195,87 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
 
+        // 1. Dark Mode (isolated .defaultClient world)
         let darkStartSource = DarkModeEngine.documentStartScript(settings: darkModeSettings)
         let darkScript = WKUserScript(
             source: darkStartSource,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
+            forMainFrameOnly: true,
+            in: .defaultClient
         )
         controller.addUserScript(darkScript)
 
+        // 2. Overlay Scrollbars (isolated .defaultClient world)
         if useOverlayScrollbars {
             let scrollbarScript = WKUserScript(
                 source: OverlayScrollbarEngine.scriptSource(isEnabled: true),
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: true
+                forMainFrameOnly: true,
+                in: .defaultClient
             )
             controller.addUserScript(scrollbarScript)
         }
 
-        let cosmeticSource = AdBlockEngine.cosmeticUserScriptSource(
+        // 3. AdBlock: general cosmetic + telemetry relay in .defaultClient; YouTube JSON/player hooks in .page
+        let ytEventChannel = "__yt_ab_\(bridgeChannelToken)"
+        let generalCosmetic = AdBlockEngine.generalCosmeticClientScriptSource(
             settings: adBlockSettings,
-            compiled: compiledAdBlock
+            compiled: compiledAdBlock,
+            eventChannel: ytEventChannel
         )
-        if !cosmeticSource.isEmpty {
-            let adScript = WKUserScript(
-                source: cosmeticSource,
+        if !generalCosmetic.isEmpty {
+            controller.addUserScript(WKUserScript(
+                source: generalCosmetic,
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: true
-            )
-            controller.addUserScript(adScript)
+                forMainFrameOnly: true,
+                in: .defaultClient
+            ))
+        }
+        let youtubeHooks = AdBlockEngine.youtubePageUserScriptSource(
+            settings: adBlockSettings,
+            eventChannel: ytEventChannel
+        )
+        if !youtubeHooks.isEmpty {
+            controller.addUserScript(WKUserScript(
+                source: youtubeHooks,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .page
+            ))
         }
 
+        // 4. Favicon observer (isolated .defaultClient world)
         let faviconObserverScript = WKUserScript(
             source: Self.faviconExtractorJS,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+            forMainFrameOnly: true,
+            in: .defaultClient
         )
         controller.addUserScript(faviconObserverScript)
 
+        // 5. Bitwarden Autofill / Save (isolated .defaultClient) + stealth WebAuthn shim (.page when enabled)
         if bitwardenSettings.isEnabled {
-            let vaultScript = WKUserScript(
-                source: WebAuthnBridge.userScriptSource(
-                    passkeyEnabled: bitwardenSettings.enablePasskeyBridge,
-                    promptSavePasswords: bitwardenSettings.promptToSavePasswords
-                ),
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: true
+            let clientVaultJS = WebAuthnBridge.clientWorldVaultScriptSource(
+                passkeyEnabled: bitwardenSettings.enablePasskeyBridge,
+                promptSavePasswords: bitwardenSettings.promptToSavePasswords,
+                channelToken: bridgeChannelToken
             )
-            controller.addUserScript(vaultScript)
+            controller.addUserScript(WKUserScript(
+                source: clientVaultJS,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            ))
+
+            if bitwardenSettings.enablePasskeyBridge {
+                let pagePasskeyJS = WebAuthnBridge.pageWorldPasskeyShimSource(channelToken: bridgeChannelToken)
+                controller.addUserScript(WKUserScript(
+                    source: pagePasskeyJS,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true,
+                    in: .page
+                ))
+            }
         }
     }
 
@@ -274,12 +335,41 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let host = URLResolver.host(for: webView.url ?? runtime.url)
         let config = settings.effectiveConfig(forHost: host)
         let script = DarkModeEngine.liveUpdateScript(for: config)
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        webView.evaluateJavaScript(script, in: nil, in: .defaultClient, completionHandler: nil)
     }
 
     public func applyOverlayScrollbarLive(isEnabled: Bool) {
         let script = OverlayScrollbarEngine.scriptSource(isEnabled: isEnabled)
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        webView.evaluateJavaScript(script, in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    /// Evaluates JavaScript asynchronously in the isolated `.defaultClient` content world
+    /// (invisible to page scripts, sharing the live DOM).
+    public func evaluateJSInClientWorld(_ script: String) async throws -> String? {
+        try await withCheckedThrowingContinuation { continuation in
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value):
+                    continuation.resume(returning: value as? String)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Evaluates JavaScript asynchronously in the `.page` content world (used for stealth diagnostics).
+    public func evaluateJSInPageWorld(_ script: String) async throws -> String? {
+        try await withCheckedThrowingContinuation { continuation in
+            webView.evaluateJavaScript(script, in: nil, in: .page) { result in
+                switch result {
+                case .success(let value):
+                    continuation.resume(returning: value as? String)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Public WebKit power-saving helper: suspends or resumes media playback when tab visibility changes.
@@ -314,7 +404,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         guard let idData = try? JSONEncoder().encode(requestId),
               let idLiteral = String(data: idData, encoding: .utf8) else { return }
         let js = "window.__archWebAuthnResolve && window.__archWebAuthnResolve(\(idLiteral), \(resultJSON));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
     }
 
     public func fillCredentials(username: String, password: String) {
@@ -323,7 +413,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
               let uLit = String(data: uData, encoding: .utf8),
               let pLit = String(data: pData, encoding: .utf8) else { return }
         let js = "window.__archFillCredentials && window.__archFillCredentials(\(uLit), \(pLit));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
     }
 
     private func setupObservations() {

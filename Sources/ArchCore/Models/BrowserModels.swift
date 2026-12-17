@@ -186,6 +186,8 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
     /// When true, the Space is archived (hidden from the bottom switcher, WebViews unloaded, preserved in Library).
     public var isArchived: Bool
     public var archivedAt: Date?
+    /// When true, the Pinned tabs & folders section under the Space header is collapsed.
+    public var isPinnedSectionCollapsed: Bool
 
     public init(
         id: UUID = UUID(),
@@ -198,7 +200,8 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         tabs: [BrowserTab] = [],
         activeTabID: UUID? = nil,
         isArchived: Bool = false,
-        archivedAt: Date? = nil
+        archivedAt: Date? = nil,
+        isPinnedSectionCollapsed: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -211,10 +214,11 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         self.activeTabID = activeTabID ?? tabs.first?.id
         self.isArchived = isArchived
         self.archivedAt = archivedAt
+        self.isPinnedSectionCollapsed = isPinnedSectionCollapsed
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, iconName, primaryColor, secondaryColor, profileID, folders, tabs, activeTabID, isArchived, archivedAt
+        case id, name, iconName, primaryColor, secondaryColor, profileID, folders, tabs, activeTabID, isArchived, archivedAt, isPinnedSectionCollapsed
     }
 
     public init(from decoder: Decoder) throws {
@@ -230,6 +234,7 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         activeTabID = try c.decodeIfPresent(UUID.self, forKey: .activeTabID)
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         archivedAt = try c.decodeIfPresent(Date.self, forKey: .archivedAt)
+        isPinnedSectionCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isPinnedSectionCollapsed) ?? false
     }
 
     public var favoriteTabs: [BrowserTab] {
@@ -262,17 +267,20 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
     public var orderedVisibleTabs: [BrowserTab] {
         var result: [BrowserTab] = []
         result.append(contentsOf: favoriteTabs)
-        result.append(contentsOf: topLevelPinnedTabs)
 
-        func collectFolder(_ folder: TabFolder) {
-            guard folder.isExpanded else { return }
-            result.append(contentsOf: tabs(inFolder: folder.id))
-            for sub in childFolders(of: folder.id) {
-                collectFolder(sub)
+        if !isPinnedSectionCollapsed {
+            result.append(contentsOf: topLevelPinnedTabs)
+
+            func collectFolder(_ folder: TabFolder) {
+                guard folder.isExpanded else { return }
+                result.append(contentsOf: tabs(inFolder: folder.id))
+                for sub in childFolders(of: folder.id) {
+                    collectFolder(sub)
+                }
             }
-        }
-        for rootFolder in childFolders(of: nil) {
-            collectFolder(rootFolder)
+            for rootFolder in childFolders(of: nil) {
+                collectFolder(rootFolder)
+            }
         }
         result.append(contentsOf: todayTabs)
         return result

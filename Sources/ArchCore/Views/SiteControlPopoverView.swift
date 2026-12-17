@@ -15,8 +15,23 @@ public struct SiteControlPopoverView: View {
         store.adBlockSettings.isActive(forHost: activeHost)
     }
 
+    private var effectiveDarkConfig: DarkModeSiteConfig {
+        store.darkModeSettings.effectiveConfig(forHost: activeHost)
+    }
+
     private var isDarkModeActive: Bool {
-        store.darkModeSettings.effectiveConfig(forHost: activeHost).isEnabled
+        effectiveDarkConfig.isActive(systemIsDark: store.isSystemDarkMode)
+    }
+
+    private var darkModeStatusSubtitle: String {
+        switch effectiveDarkConfig.activation {
+        case .off:
+            return "Off"
+        case .auto:
+            return store.isSystemDarkMode ? "Auto • Active (System Dark)" : "Auto • Paused (System Light)"
+        case .on:
+            return "Always On"
+        }
     }
 
     private var blockedOnPage: Int {
@@ -205,7 +220,7 @@ public struct SiteControlPopoverView: View {
 
             // Forced Dark Mode Extension Row
             HStack(spacing: 10) {
-                Image(systemName: isDarkModeActive ? "moon.fill" : "moon")
+                Image(systemName: effectiveDarkConfig.activation == .auto ? "circle.lefthalf.filled" : (isDarkModeActive ? "moon.fill" : "moon"))
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(isDarkModeActive ? .yellow : .secondary)
                     .frame(width: 26, height: 26)
@@ -214,20 +229,28 @@ public struct SiteControlPopoverView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Forced Dark Mode")
                         .font(.system(size: 12.5, weight: .medium))
-                    Text(isDarkModeActive ? "Active (Dark Reader mode)" : "Off")
+                    Text(darkModeStatusSubtitle)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer()
 
-                Toggle("", isOn: Binding(
-                    get: { isDarkModeActive },
-                    set: { _ in store.toggleDarkModeQuick() }
-                ))
+                Picker("", selection: Binding(
+                    get: { effectiveDarkConfig.activation },
+                    set: { mode in
+                        store.setDarkModeActivationForCurrentContext(mode)
+                    }
+                )) {
+                    ForEach(DarkModeActivation.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
                 .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .frame(width: 124)
 
                 Button {
                     store.siteControlActiveTab = .darkMode
