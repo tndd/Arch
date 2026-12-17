@@ -502,10 +502,18 @@ public struct FaviconView: View {
         let nonce: Int
     }
 
+    private var displayedImage: NSImage? {
+        if let image {
+            return image
+        }
+        guard let host, !host.isEmpty else { return nil }
+        return FaviconCache.shared.cachedImage(forHost: host, isDarkBackground: isDarkBackground)
+    }
+
     public var body: some View {
         Group {
-            if let image {
-                Image(nsImage: image)
+            if let resolved = displayedImage {
+                Image(nsImage: resolved)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
