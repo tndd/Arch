@@ -5,12 +5,15 @@ import SwiftUI
 
 public struct BitwardenPopoverView: View {
     @Bindable public var store: BrowserStore
+    public let embeddedInControlCenter: Bool
     @State private var masterPassword: String = ""
     @State private var searchQuery: String = ""
+    @State private var showManualPasswordField: Bool = false
     @FocusState private var isPasswordFocused: Bool
 
-    public init(store: BrowserStore) {
+    public init(store: BrowserStore, embeddedInControlCenter: Bool = false) {
         self.store = store
+        self.embeddedInControlCenter = embeddedInControlCenter
     }
 
     private var filteredItems: [BitwardenVaultItem] {
@@ -78,7 +81,8 @@ public struct BitwardenPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: embeddedInControlCenter ? nil : 368, alignment: .topLeading)
+        .frame(minHeight: store.isBitwardenUnlocked ? 420 : 250, alignment: .top)
         .onAppear {
             Task { await store.refreshBitwardenStatus() }
         }
@@ -136,27 +140,61 @@ public struct BitwardenPopoverView: View {
     }
 
     private var unlockView: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 12) {
             if let email = store.bitwardenStatus?.userEmail, !email.isEmpty {
-                Text(email)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: "person.circle")
+                        .foregroundStyle(.secondary)
+                    Text(email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if store.hasStoredBitwardenKeychainSession {
                 Button {
                     Task { await store.unlockBitwardenWithTouchID() }
                 } label: {
-                    HStack {
-                        Image(systemName: "touchid")
+                    HStack(spacing: 8) {
+                        if store.isBitwardenBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "touchid")
+                                .font(.system(size: 16, weight: .medium))
+                        }
                         Text("Touch ID でアンロック")
+                            .font(.system(size: 13.5, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(store.isBitwardenBusy)
-            }
 
+                DisclosureGroup("マスターパスワードで手動入力", isExpanded: $showManualPasswordField) {
+                    manualPasswordUnlockRow
+                        .padding(.top, 6)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else {
+                Text("初回のみマスターパスワードでアンロックすると、次回からは Touch ID だけで開けます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                manualPasswordUnlockRow
+            }
+        }
+        .onAppear {
+            if !store.hasStoredBitwardenKeychainSession {
+                isPasswordFocused = true
+            }
+        }
+    }
+
+    private var manualPasswordUnlockRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
             SecureField("マスターパスワードを入力…", text: $masterPassword)
                 .textFieldStyle(.roundedBorder)
                 .focused($isPasswordFocused)
@@ -172,11 +210,6 @@ public struct BitwardenPopoverView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(masterPassword.isEmpty || store.isBitwardenBusy)
-            }
-        }
-        .onAppear {
-            if !store.hasStoredBitwardenKeychainSession {
-                isPasswordFocused = true
             }
         }
     }
@@ -214,19 +247,32 @@ public struct BitwardenPopoverView: View {
 
             let items = filteredItems
             if items.isEmpty {
-                Text(searchQuery.isEmpty ? "このサイトに一致するログインはありません" : "一致するアイテムがありません")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "key.slash")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text(searchQuery.isEmpty ? "このサイトに一致するログインはありません" : "一致するアイテムがありません")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if searchQuery.isEmpty && !store.bitwardenItems.isEmpty {
+                        Text("上の検索欄から全 \(store.bitwardenItems.count) 件を検索できます")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, minHeight: 280)
             } else {
                 ScrollView {
-                    VStack(spacing: 6) {
-                        ForEach(items.prefix(12)) { item in
+                    VStack(spacing: 8) {
+                        ForEach(items.prefix(30)) { item in
                             vaultItemRow(item)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                .frame(maxHeight: 230)
+                .frame(minHeight: 300, maxHeight: 410)
             }
         }
     }
@@ -294,6 +340,7 @@ public struct BitwardenPopoverView: View {
 public struct PasskeyApprovalOverlayView: View {
     @Bindable public var store: BrowserStore
     @State private var masterPassword: String = ""
+    @State private var didAutoTriggerTouchID: Bool = false
 
     public init(store: BrowserStore) {
         self.store = store
@@ -412,6 +459,14 @@ public struct PasskeyApprovalOverlayView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(masterPassword.isEmpty || store.isBitwardenBusy)
             }
+        }
+        .onAppear {
+            guard !didAutoTriggerTouchID,
+                  !store.isBitwardenUnlocked,
+                  store.hasStoredBitwardenKeychainSession,
+                  !store.isBitwardenBusy else { return }
+            didAutoTriggerTouchID = true
+            Task { await store.unlockBitwardenWithTouchID() }
         }
     }
 
@@ -630,6 +685,11 @@ public struct BitwardenSettingsTabView: View {
                             .disabled(masterPassword.isEmpty || store.isBitwardenBusy)
                     }
                     Spacer()
+                    if store.hasStoredBitwardenKeychainSession {
+                        Button("Forget Touch ID", role: .destructive) {
+                            Task { await store.forgetBitwardenTouchIDCredentials() }
+                        }
+                    }
                     Button("Refresh") {
                         Task { await store.refreshBitwardenStatus() }
                     }

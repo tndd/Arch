@@ -52,7 +52,7 @@ public struct SettingsView: View {
                 Label("Dark Mode", systemImage: "moon.fill")
             }
         }
-        .frame(width: 540, height: 480)
+        .frame(width: 580, height: 560)
     }
 
     private var appearanceTab: some View {

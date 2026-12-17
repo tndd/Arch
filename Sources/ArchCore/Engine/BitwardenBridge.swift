@@ -186,10 +186,44 @@ public enum BitwardenError: LocalizedError {
 
 public enum BitwardenKeychain {
     private static let service = "dev.arch.browser.bitwarden"
-    private static let account = "bw_session"
+    private static let sessionAccount = "bw_session"
+    private static let masterAccount = "bw_master_unlock"
 
     public static func saveSession(_ token: String) {
-        let data = Data(token.utf8)
+        saveValue(token, account: sessionAccount)
+    }
+
+    public static func loadSession() -> String? {
+        loadValue(account: sessionAccount)
+    }
+
+    public static func deleteSession() {
+        deleteValue(account: sessionAccount)
+    }
+
+    public static func saveMasterPassword(_ password: String) {
+        saveValue(password, account: masterAccount)
+    }
+
+    public static func loadMasterPassword() -> String? {
+        loadValue(account: masterAccount)
+    }
+
+    public static func deleteMasterPassword() {
+        deleteValue(account: masterAccount)
+    }
+
+    public static func deleteAll() {
+        deleteSession()
+        deleteMasterPassword()
+    }
+
+    public static var hasSavedUnlockCredentials: Bool {
+        loadSession() != nil || loadMasterPassword() != nil
+    }
+
+    private static func saveValue(_ value: String, account: String) {
+        let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -203,7 +237,7 @@ public enum BitwardenKeychain {
         SecItemAdd(insert as CFDictionary, nil)
     }
 
-    public static func loadSession() -> String? {
+    private static func loadValue(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -217,7 +251,7 @@ public enum BitwardenKeychain {
         return String(data: data, encoding: .utf8)
     }
 
-    public static func deleteSession() {
+    private static func deleteValue(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

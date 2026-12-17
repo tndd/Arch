@@ -6,6 +6,7 @@ public struct SiteControlPopoverView: View {
 
     private enum SectionTab: String, CaseIterable, Identifiable {
         case overview = "Site"
+        case passwords = "Passwords"
         case adBlock = "AdBlock"
         case darkMode = "Dark"
         var id: String { rawValue }
@@ -51,13 +52,15 @@ public struct SiteControlPopoverView: View {
             switch activeTab {
             case .overview:
                 overviewContent
+            case .passwords:
+                BitwardenPopoverView(store: store, embeddedInControlCenter: true)
             case .adBlock:
                 AdBlockPopoverView(store: store)
             case .darkMode:
                 DarkModePopoverView(store: store)
             }
         }
-        .frame(width: 316)
+        .frame(width: activeTab == .passwords ? 372 : 332)
     }
 
     private var overviewContent: some View {
@@ -224,10 +227,69 @@ public struct SiteControlPopoverView: View {
                 .help("Adjust Dark Mode sliders")
             }
 
+            // Bitwarden Passwords & Passkeys Row
+            if store.bitwardenSettings.isEnabled {
+                bitwardenControlRow
+            }
+
             // Local On-Device Page Translation Row
             translationControlRow
         }
         .padding(14)
+    }
+
+    private var bitwardenControlRow: some View {
+        let matchedCount = store.matchingBitwardenItemsForActiveSite.count
+
+        return HStack(spacing: 10) {
+            Image(systemName: store.isBitwardenUnlocked ? "key.shield.fill" : "key.shield")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(store.isBitwardenUnlocked ? Color.accentColor : .secondary)
+                .frame(width: 26, height: 26)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Bitwarden Vault")
+                    .font(.system(size: 12.5, weight: .medium))
+                Text(
+                    store.isBitwardenUnlocked
+                        ? (matchedCount > 0 ? "\(matchedCount) login\(matchedCount == 1 ? "" : "s") for this site" : "Unlocked • \(store.bitwardenItems.count) items")
+                        : (store.hasStoredBitwardenKeychainSession ? "Locked • Touch ID ready" : "Locked")
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if !store.isBitwardenUnlocked && store.hasStoredBitwardenKeychainSession {
+                Button {
+                    Task {
+                        await store.unlockBitwardenWithTouchID()
+                        if store.isBitwardenUnlocked {
+                            activeTab = .passwords
+                        }
+                    }
+                } label: {
+                    Label("Touch ID", systemImage: "touchid")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(store.isBitwardenBusy)
+            }
+
+            Button {
+                activeTab = .passwords
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("Open Passwords & Passkeys")
+        }
     }
 
     private var translationControlRow: some View {

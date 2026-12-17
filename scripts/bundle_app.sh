@@ -83,8 +83,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+SIGN_IDENTITY="${ARCH_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"Arch Local Signing"'; then
+    SIGN_IDENTITY="Arch Local Signing"
+fi
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "==> Signing ${APP_BUNDLE} with '${SIGN_IDENTITY}'..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null 2>&1 || true
+else
+    echo "==> Ad-hoc signing ${APP_BUNDLE}..."
+    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 echo "==> Refreshing LaunchServices icon cache..."
 touch "$APP_BUNDLE" "$CONTENTS_DIR/Info.plist" "$RESOURCES_DIR/AppIcon.icns" 2>/dev/null || true

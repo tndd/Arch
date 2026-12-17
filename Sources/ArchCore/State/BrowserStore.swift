@@ -1823,7 +1823,7 @@ public final class BrowserStore {
     }
 
     public var hasStoredBitwardenKeychainSession: Bool {
-        BitwardenKeychain.loadSession() != nil
+        BitwardenKeychain.hasSavedUnlockCredentials
     }
 
     public var matchingBitwardenItemsForActiveSite: [BitwardenVaultItem] {
@@ -1855,7 +1855,7 @@ public final class BrowserStore {
     public func updateBitwardenSettings(_ mutate: (inout BitwardenSettings) -> Void) {
         mutate(&bitwardenSettings)
         if !bitwardenSettings.rememberSessionInKeychain {
-            BitwardenKeychain.deleteSession()
+            BitwardenKeychain.deleteAll()
         }
         for managed in managedTabs.values {
             managed.updateUserScripts(
@@ -1912,6 +1912,7 @@ public final class BrowserStore {
             bitwardenSessionToken = session
             if bitwardenSettings.rememberSessionInKeychain {
                 BitwardenKeychain.saveSession(session)
+                BitwardenKeychain.saveMasterPassword(masterPassword)
             }
             try await BitwardenBridge.sync(cliPath: cli, session: session)
             bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: session)
@@ -1928,8 +1929,8 @@ public final class BrowserStore {
             bitwardenErrorMessage = BitwardenError.cliNotFound.localizedDescription
             return
         }
-        guard let saved = BitwardenKeychain.loadSession(), !saved.isEmpty else {
-            bitwardenErrorMessage = "No saved session in Keychain. Unlock once with your Master Password."
+        guard BitwardenKeychain.hasSavedUnlockCredentials else {
+            bitwardenErrorMessage = "初回のみマスターパスワードでアンロックすると、次回から Touch ID で開けます。"
             return
         }
         isBitwardenBusy = true
@@ -1937,17 +1938,34 @@ public final class BrowserStore {
         defer { isBitwardenBusy = false }
         do {
             try await BitwardenKeychain.authenticateWithBiometrics(reason: "Unlock Bitwarden Vault in Arch")
-            let st = try await BitwardenBridge.status(cliPath: cli, session: saved)
-            guard st.status == "unlocked" else {
-                BitwardenKeychain.deleteSession()
-                bitwardenErrorMessage = "Saved session expired. Please unlock with your Master Password."
+
+            // 1. Try existing BW_SESSION first (fastest path)
+            var activeSession: String?
+            if let savedSession = BitwardenKeychain.loadSession(), !savedSession.isEmpty {
+                let st = try? await BitwardenBridge.status(cliPath: cli, session: savedSession)
+                if st?.status == "unlocked" {
+                    activeSession = savedSession
+                    bitwardenStatus = st
+                }
+            }
+
+            // 2. If session expired or bw was locked, transparently re-unlock via Touch ID-protected master password
+            if activeSession == nil, let savedMaster = BitwardenKeychain.loadMasterPassword(), !savedMaster.isEmpty {
+                let refreshed = try await BitwardenBridge.unlock(cliPath: cli, masterPassword: savedMaster)
+                BitwardenKeychain.saveSession(refreshed)
+                activeSession = refreshed
+            }
+
+            guard let session = activeSession else {
+                bitwardenErrorMessage = "保存済みセッションが無効になりました。マスターパスワードで一度アンロックしてください。"
                 return
             }
-            bitwardenSessionToken = saved
-            bitwardenStatus = st
-            try await BitwardenBridge.sync(cliPath: cli, session: saved)
-            bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: saved)
+
+            bitwardenSessionToken = session
+            try await BitwardenBridge.sync(cliPath: cli, session: session)
+            bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: session)
             isBitwardenUnlocked = true
+            await refreshBitwardenStatus()
             showToast("Bitwarden unlocked with Touch ID")
         } catch {
             bitwardenErrorMessage = error.localizedDescription
@@ -1972,17 +1990,27 @@ public final class BrowserStore {
         }
     }
 
+    /// Locks the in-memory vault while keeping Touch ID quick-unlock credentials intact.
     public func lockBitwarden() async {
         bitwardenSessionToken = nil
         bitwardenItems = []
         isBitwardenUnlocked = false
         bitwardenErrorMessage = nil
-        BitwardenKeychain.deleteSession()
+        showToast("Bitwarden locked (Touch ID ready)")
+    }
+
+    /// Fully clears saved Touch ID Keychain credentials and locks the CLI vault.
+    public func forgetBitwardenTouchIDCredentials() async {
+        bitwardenSessionToken = nil
+        bitwardenItems = []
+        isBitwardenUnlocked = false
+        bitwardenErrorMessage = nil
+        BitwardenKeychain.deleteAll()
         if let cli = resolvedBitwardenCLIPath {
             await BitwardenBridge.lock(cliPath: cli)
             await refreshBitwardenStatus()
         }
-        showToast("Bitwarden locked")
+        showToast("Cleared saved Bitwarden Touch ID credentials")
     }
 
     public func autofillBitwardenItem(_ item: BitwardenVaultItem) {
