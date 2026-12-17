@@ -286,50 +286,114 @@ private struct LanguageDropdownRow: View {
         VStack(alignment: .leading, spacing: 7) {
             Text(label)
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(.white.opacity(0.74))
 
-            Menu {
-                ForEach(TranslationLanguageOption.supportedTargets) { lang in
-                    Button {
-                        selection = lang.code
-                    } label: {
-                        HStack {
-                            Text(displayLabel(lang.code))
-                            if selection == lang.code {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack {
-                    Text(currentName)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.95))
-                    Spacer()
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(isHovered ? 0.85 : 0.62))
-                }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(
-                    Color.black.opacity(isHovered ? 0.30 : 0.22),
-                    in: RoundedRectangle(cornerRadius: 9)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9)
-                        .stroke(
-                            Color.white.opacity(isHovered ? 0.34 : 0.22),
-                            lineWidth: 1
-                        )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 9))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+            NativeDropdownField(
+                currentTitle: currentName,
+                options: TranslationLanguageOption.supportedTargets.map { ($0.code, displayLabel($0.code)) },
+                selectedValue: $selection,
+                isHovered: isHovered
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background(
+                Color.white.opacity(isHovered ? 0.13 : 0.085),
+                in: RoundedRectangle(cornerRadius: 9)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(
+                        Color.white.opacity(isHovered ? 0.34 : 0.20),
+                        lineWidth: 1
+                    )
+            )
             .onHover { isHovered = $0 }
+        }
+    }
+}
+
+/// Renders a custom full-width bordered dropdown box in SwiftUI while popping up a genuine native NSMenu
+/// directly beneath the field on click (avoids SwiftUI macOS `Menu` stripping custom borders/backgrounds).
+private struct NativeDropdownField: View {
+    let currentTitle: String
+    let options: [(value: String, title: String)]
+    @Binding var selectedValue: String
+    let isHovered: Bool
+
+    var body: some View {
+        ZStack {
+            HStack {
+                Text(currentTitle)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isHovered ? 0.90 : 0.65))
+            }
+            .padding(.horizontal, 14)
+            .allowsHitTesting(false)
+
+            NativeMenuTriggerView(
+                options: options,
+                selectedValue: selectedValue,
+                onSelect: { newVal in
+                    selectedValue = newVal
+                }
+            )
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+private struct NativeMenuTriggerView: NSViewRepresentable {
+    let options: [(value: String, title: String)]
+    let selectedValue: String
+    let onSelect: (String) -> Void
+
+    func makeNSView(context: Context) -> MenuTriggerNSView {
+        let view = MenuTriggerNSView()
+        view.options = options
+        view.selectedValue = selectedValue
+        view.onSelect = onSelect
+        return view
+    }
+
+    func updateNSView(_ nsView: MenuTriggerNSView, context: Context) {
+        nsView.options = options
+        nsView.selectedValue = selectedValue
+        nsView.onSelect = onSelect
+    }
+}
+
+private final class MenuTriggerNSView: NSView {
+    var options: [(value: String, title: String)] = []
+    var selectedValue: String = ""
+    var onSelect: ((String) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        for option in options {
+            let item = NSMenuItem(
+                title: option.title,
+                action: #selector(handleMenuSelection(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = option.value
+            item.state = (option.value == selectedValue) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.minimumWidth = bounds.width
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+    }
+
+    @objc private func handleMenuSelection(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? String {
+            onSelect?(value)
         }
     }
 }
