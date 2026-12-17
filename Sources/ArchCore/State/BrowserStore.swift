@@ -64,6 +64,12 @@ public enum CommandBarMode: Equatable, Sendable {
     case newTabInFolder(UUID)
 }
 
+public enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
+    case spaces = "スペース"
+    case history = "履歴"
+    public var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 public final class BrowserStore {
@@ -84,6 +90,7 @@ public final class BrowserStore {
     public var inlineRenamingFolderID: UUID?
 
     public var isHistoryDrawerPresented: Bool = false
+    public var activeLibrarySection: LibrarySection = .spaces
     public var history: [HistoryEntry] = []
 
     public var adBlockSettings: AdBlockSettings
@@ -177,8 +184,19 @@ public final class BrowserStore {
 
     // MARK: - Computed Properties
 
+    public var activeSpaces: [Space] {
+        spaces.filter { !$0.isArchived }
+    }
+
+    public var archivedSpaces: [Space] {
+        spaces.filter { $0.isArchived }
+    }
+
     public var activeSpaceIndex: Int {
-        spaces.firstIndex(where: { $0.id == activeSpaceID }) ?? 0
+        if let idx = spaces.firstIndex(where: { $0.id == activeSpaceID && !$0.isArchived }) {
+            return idx
+        }
+        return spaces.firstIndex(where: { !$0.isArchived }) ?? 0
     }
 
     public var activeSpace: Space {
@@ -359,7 +377,25 @@ public final class BrowserStore {
     }
 
     public func toggleHistoryDrawer() {
-        isHistoryDrawerPresented.toggle()
+        if isHistoryDrawerPresented && activeLibrarySection == .history {
+            isHistoryDrawerPresented = false
+        } else {
+            activeLibrarySection = .history
+            isHistoryDrawerPresented = true
+        }
+    }
+
+    public func toggleLibraryDrawer(section: LibrarySection? = nil) {
+        if let section {
+            if isHistoryDrawerPresented && activeLibrarySection == section {
+                isHistoryDrawerPresented = false
+            } else {
+                activeLibrarySection = section
+                isHistoryDrawerPresented = true
+            }
+        } else {
+            isHistoryDrawerPresented.toggle()
+        }
     }
 
     // MARK: - Tab Management (Arc-style Pinned / Favorites / Folders / Today)
@@ -867,20 +903,74 @@ public final class BrowserStore {
     // MARK: - Space Management
 
     public func selectSpace(_ spaceID: UUID) {
-        guard spaces.contains(where: { $0.id == spaceID }) else { return }
+        guard let idx = spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        if spaces[idx].isArchived {
+            spaces[idx].isArchived = false
+            spaces[idx].archivedAt = nil
+        }
         activeSpaceID = spaceID
         scheduleSave()
     }
 
     public func selectSpaceAtIndex(_ oneBasedIndex: Int) {
-        guard oneBasedIndex >= 1, oneBasedIndex <= spaces.count else { return }
-        selectSpace(spaces[oneBasedIndex - 1].id)
+        let visible = activeSpaces
+        guard oneBasedIndex >= 1, oneBasedIndex <= visible.count else { return }
+        selectSpace(visible[oneBasedIndex - 1].id)
     }
 
     public func selectRelativeSpace(offset: Int) {
-        guard spaces.count > 1 else { return }
-        let nextIdx = (activeSpaceIndex + offset + spaces.count) % spaces.count
-        selectSpace(spaces[nextIdx].id)
+        let visible = activeSpaces
+        guard visible.count > 1,
+              let cur = visible.firstIndex(where: { $0.id == activeSpaceID }) else { return }
+        let nextIdx = (cur + offset + visible.count) % visible.count
+        selectSpace(visible[nextIdx].id)
+    }
+
+    public func archiveSpace(_ spaceID: UUID) {
+        guard activeSpaces.count > 1,
+              let idx = spaces.firstIndex(where: { $0.id == spaceID }),
+              !spaces[idx].isArchived else {
+            showToast("At least one active Space is required")
+            return
+        }
+        for tab in spaces[idx].tabs {
+            unloadWebView(for: tab.id)
+        }
+        let name = spaces[idx].name
+        spaces[idx].isArchived = true
+        spaces[idx].archivedAt = Date()
+
+        if activeSpaceID == spaceID {
+            if let fallback = activeSpaces.first {
+                activeSpaceID = fallback.id
+            }
+        }
+        scheduleSave()
+        showToast("Archived space \"\(name)\"")
+    }
+
+    public func unarchiveSpace(_ spaceID: UUID, activate: Bool = true) {
+        guard let idx = spaces.firstIndex(where: { $0.id == spaceID }),
+              spaces[idx].isArchived else { return }
+        spaces[idx].isArchived = false
+        spaces[idx].archivedAt = nil
+        if activate {
+            activeSpaceID = spaceID
+        }
+        scheduleSave()
+        showToast("Restored space \"\(spaces[idx].name)\"")
+    }
+
+    public func moveSpace(_ spaceID: UUID, offset: Int) {
+        let visibleIDs = activeSpaces.map(\.id)
+        guard let pos = visibleIDs.firstIndex(of: spaceID) else { return }
+        let targetPos = pos + offset
+        guard targetPos >= 0, targetPos < visibleIDs.count else { return }
+        let targetID = visibleIDs[targetPos]
+        guard let srcIdx = spaces.firstIndex(where: { $0.id == spaceID }),
+              let dstIdx = spaces.firstIndex(where: { $0.id == targetID }) else { return }
+        spaces.swapAt(srcIdx, dstIdx)
+        scheduleSave()
     }
 
     @discardableResult
@@ -920,14 +1010,17 @@ public final class BrowserStore {
     }
 
     public func deleteSpace(_ spaceID: UUID) {
-        guard spaces.count > 1,
-              let idx = spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        guard let idx = spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        if !spaces[idx].isArchived && activeSpaces.count <= 1 {
+            showToast("At least one active Space is required")
+            return
+        }
         for tab in spaces[idx].tabs {
             unloadWebView(for: tab.id)
         }
         spaces.remove(at: idx)
         if activeSpaceID == spaceID {
-            activeSpaceID = spaces[max(0, idx - 1)].id
+            activeSpaceID = activeSpaces.first?.id ?? spaces[0].id
         }
         scheduleSave()
     }

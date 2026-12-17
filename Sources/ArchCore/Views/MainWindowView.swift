@@ -104,10 +104,10 @@ public struct MainWindowView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
 
-            // Arc-style History slide-out drawer from the left edge
+            // Arc-style Library slide-out drawer (Spaces + Archived Spaces + History)
             if store.isHistoryDrawerPresented {
                 ZStack(alignment: .leading) {
-                    Color.black.opacity(0.24)
+                    Color.black.opacity(0.28)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -115,7 +115,7 @@ public struct MainWindowView: View {
                             }
                         }
 
-                    HistoryDrawerView(store: store)
+                    LibraryDrawerView(store: store)
                         .ignoresSafeArea(.container, edges: .top)
                         .transition(.move(edge: .leading))
                 }

@@ -65,10 +65,10 @@ public struct CommandBarView: View {
             }
         }
 
-        // Matching open tabs across Spaces (prioritizing active Space and recently accessed)
+        // Matching open tabs across active (non-archived) Spaces
         if targetFolderID == nil {
             let lower = trimmed.lowercased()
-            let sortedSpaces = store.spaces.sorted { a, _ in a.id == store.activeSpaceID }
+            let sortedSpaces = store.activeSpaces.sorted { a, _ in a.id == store.activeSpaceID }
             for space in sortedSpaces {
                 let tabs = space.tabs.sorted { $0.lastAccessedAt > $1.lastAccessedAt }
                 for tab in tabs {

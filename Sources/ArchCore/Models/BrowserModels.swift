@@ -183,6 +183,9 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
     public var folders: [TabFolder]
     public var tabs: [BrowserTab]
     public var activeTabID: UUID?
+    /// When true, the Space is archived (hidden from the bottom switcher, WebViews unloaded, preserved in Library).
+    public var isArchived: Bool
+    public var archivedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -193,7 +196,9 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         profileID: UUID = UUID(),
         folders: [TabFolder] = [],
         tabs: [BrowserTab] = [],
-        activeTabID: UUID? = nil
+        activeTabID: UUID? = nil,
+        isArchived: Bool = false,
+        archivedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -204,10 +209,12 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         self.folders = folders
         self.tabs = tabs
         self.activeTabID = activeTabID ?? tabs.first?.id
+        self.isArchived = isArchived
+        self.archivedAt = archivedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, iconName, primaryColor, secondaryColor, profileID, folders, tabs, activeTabID
+        case id, name, iconName, primaryColor, secondaryColor, profileID, folders, tabs, activeTabID, isArchived, archivedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -221,6 +228,8 @@ public struct Space: Identifiable, Codable, Hashable, Sendable {
         folders = try c.decodeIfPresent([TabFolder].self, forKey: .folders) ?? []
         tabs = try c.decodeIfPresent([BrowserTab].self, forKey: .tabs) ?? []
         activeTabID = try c.decodeIfPresent(UUID.self, forKey: .activeTabID)
+        isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        archivedAt = try c.decodeIfPresent(Date.self, forKey: .archivedAt)
     }
 
     public var favoriteTabs: [BrowserTab] {

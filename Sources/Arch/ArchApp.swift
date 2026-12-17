@@ -158,12 +158,19 @@ struct ArchApp: App {
                 }
                 .keyboardShortcut("s", modifiers: .command)
 
-                Button("Toggle History") {
+                Button("Library: History") {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        store.toggleHistoryDrawer()
+                        store.toggleLibraryDrawer(section: .history)
                     }
                 }
                 .keyboardShortcut("y", modifiers: .command)
+
+                Button("Library: Spaces") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.toggleLibraryDrawer(section: .spaces)
+                    }
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
 
                 Button("Toggle Forced Dark Mode") {
                     store.toggleDarkModeQuick()

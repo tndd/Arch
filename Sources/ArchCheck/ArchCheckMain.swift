@@ -156,6 +156,23 @@ struct ArchCheck {
             // Persist custom sidebar width
             store.setSidebarWidth(292)
 
+            // Space archiving & restoration
+            let archiveTarget = store.createSpace(
+                name: "ArchiveMe",
+                iconName: "book.fill",
+                primaryColor: RGBAColor.presets[0].primary,
+                secondaryColor: RGBAColor.presets[0].secondary
+            )
+            store.archiveSpace(archiveTarget.id)
+            let archivedOK = store.archivedSpaces.contains(where: { $0.id == archiveTarget.id })
+                && !store.activeSpaces.contains(where: { $0.id == archiveTarget.id })
+            store.unarchiveSpace(archiveTarget.id, activate: false)
+            let unarchivedOK = store.activeSpaces.contains(where: { $0.id == archiveTarget.id })
+                && !store.archivedSpaces.contains(where: { $0.id == archiveTarget.id })
+            // Keep one archived space for persistence verification, then restore active space to newSpace
+            store.archiveSpace(archiveTarget.id)
+            store.selectSpace(newSpace.id)
+
             store.saveImmediately()
 
             let reloaded = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
@@ -169,7 +186,10 @@ struct ArchCheck {
                 && favReordered
                 && folderReordered
                 && promotedToFavorite
-                && reloaded.spaces.count == initialCount + 1
+                && archivedOK
+                && unarchivedOK
+                && reloaded.spaces.count == initialCount + 2
+                && reloaded.archivedSpaces.contains(where: { $0.name == "ArchiveMe" })
                 && reloaded.activeSpaceID == newSpace.id
                 && reloaded.activeSpace.folders.contains(where: { $0.name == "AI" })
                 && reloaded.activeSpace.tabs(inFolder: folder.id).first?.urlString == "https://swift.org"

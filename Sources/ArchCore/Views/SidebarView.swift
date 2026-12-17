@@ -630,8 +630,13 @@ public struct SidebarView: View {
                         store.clearTodayTabs()
                     }
                 }
-                if store.spaces.count > 1 {
+                if store.activeSpaces.count > 1 {
                     Divider()
+                    Button {
+                        store.archiveSpace(store.activeSpaceID)
+                    } label: {
+                        Label("Archive Space", systemImage: "archivebox")
+                    }
                     Button("Delete Space", role: .destructive) {
                         store.deleteSpace(store.activeSpaceID)
                     }
@@ -1011,7 +1016,7 @@ public struct SidebarView: View {
     private var bottomArcBar: some View {
         ZStack {
             HStack(spacing: 5) {
-                ForEach(store.spaces) { space in
+                ForEach(store.activeSpaces) { space in
                     let isSelected = space.id == store.activeSpaceID
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
@@ -1039,8 +1044,11 @@ public struct SidebarView: View {
                             store.editingSpaceID = space.id
                             store.isSpaceEditorPresented = true
                         }
-                        if store.spaces.count > 1 {
+                        if store.activeSpaces.count > 1 {
                             Divider()
+                            Button("Archive Space") {
+                                store.archiveSpace(space.id)
+                            }
                             Button("Delete Space", role: .destructive) {
                                 store.deleteSpace(space.id)
                             }
@@ -1053,10 +1061,10 @@ public struct SidebarView: View {
             HStack {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        store.toggleHistoryDrawer()
+                        store.toggleLibraryDrawer()
                     }
                 } label: {
-                    Image(systemName: "clock.arrow.circlepath")
+                    Image(systemName: "archivebox")
                         .font(.system(size: 12.5 * uiScale, weight: .medium))
                         .foregroundStyle(store.isHistoryDrawerPresented ? primaryText : secondaryText)
                         .frame(width: 24, height: 22)
@@ -1067,7 +1075,7 @@ public struct SidebarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("History (⌘Y)")
+                .help("Library — Spaces & History (⌘Y)")
 
                 Spacer()
 
