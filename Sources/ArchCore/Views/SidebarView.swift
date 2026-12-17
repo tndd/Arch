@@ -232,6 +232,7 @@ private struct FolderLiveDropDelegate: DropDelegate {
 
 public struct SidebarView: View {
     @Bindable public var store: BrowserStore
+    @Namespace private var tabFlightNamespace
     @State private var dragSession = SidebarDragSession()
     @State private var hoveredTabID: UUID?
     @State private var hoveredFolderID: UUID?
@@ -676,6 +677,7 @@ public struct SidebarView: View {
                     iconSize: rowIconSize,
                     uiScale: uiScale,
                     sidebarWidth: store.sidebarWidth,
+                    isDarkTheme: isDarkTheme,
                     hoveredTabID: $hoveredTabID,
                     hoveredFolderID: $hoveredFolderID,
                     primaryText: primaryText,
@@ -826,6 +828,7 @@ public struct SidebarView: View {
             }
         }
         .contentShape(RoundedRectangle(cornerRadius: 8))
+        .matchedGeometryEffect(id: tab.id, in: tabFlightNamespace)
         .onTapGesture {
             store.selectTab(tab.id)
         }
@@ -1097,6 +1100,7 @@ private struct FolderTreeView: View {
     let iconSize: CGFloat
     let uiScale: CGFloat
     let sidebarWidth: CGFloat
+    let isDarkTheme: Bool
     @Binding var hoveredTabID: UUID?
     @Binding var hoveredFolderID: UUID?
     let primaryText: Color
@@ -1113,6 +1117,10 @@ private struct FolderTreeView: View {
 
     private var isLifted: Bool {
         dragSession.draggingFolderID == folder.id
+    }
+
+    private var isInlineRenaming: Bool {
+        store.inlineRenamingFolderID == folder.id
     }
 
     var body: some View {
@@ -1134,6 +1142,7 @@ private struct FolderTreeView: View {
             }
             .contentShape(RoundedRectangle(cornerRadius: 8))
             .onTapGesture {
+                guard !isInlineRenaming else { return }
                 withAnimation(.easeInOut(duration: 0.14)) {
                     store.toggleFolderExpanded(id: folder.id)
                 }
@@ -1163,10 +1172,10 @@ private struct FolderTreeView: View {
                 Button("New Tab in Folder…") {
                     store.presentCommandBar(mode: .newTabInFolder(folder.id))
                 }
-                Button("New Subfolder…") {
+                Button("New Subfolder") {
                     store.presentNewFolderSheet(parentFolderID: folder.id)
                 }
-                Button("Rename Folder…") {
+                Button("Rename Folder") {
                     store.presentRenameFolderSheet(folderID: folder.id)
                 }
                 if folder.parentFolderID != nil {
@@ -1204,6 +1213,7 @@ private struct FolderTreeView: View {
                             iconSize: iconSize,
                             uiScale: uiScale,
                             sidebarWidth: sidebarWidth,
+                            isDarkTheme: isDarkTheme,
                             hoveredTabID: $hoveredTabID,
                             hoveredFolderID: $hoveredFolderID,
                             primaryText: primaryText,
@@ -1220,19 +1230,31 @@ private struct FolderTreeView: View {
 
     private func folderRowBody(indent: Int) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: folder.isExpanded ? "folder.fill" : "folder")
-                .font(.system(size: max(12.5, (fontSize * 0.96).rounded())))
-                .foregroundStyle(secondaryText)
-                .frame(width: iconSize, height: iconSize)
+            ArcFolderIconView(isOpen: folder.isExpanded, size: max(15, iconSize + 1))
 
-            Text(folder.name)
-                .font(.system(size: fontSize, weight: .regular))
-                .lineLimit(1)
-                .foregroundStyle(primaryText.opacity(0.88))
+            if isInlineRenaming {
+                InlineRenameTextField(
+                    initialText: folder.name,
+                    fontSize: fontSize,
+                    isDarkTheme: isDarkTheme,
+                    onCommit: { newName in
+                        store.commitInlineFolderRename(folderID: folder.id, newName: newName)
+                    },
+                    onCancel: {
+                        store.cancelInlineFolderRename(folderID: folder.id)
+                    }
+                )
+                .frame(height: fontSize + 6)
+            } else {
+                Text(folder.name)
+                    .font(.system(size: fontSize, weight: .medium))
+                    .lineLimit(1)
+                    .foregroundStyle(primaryText.opacity(0.92))
+            }
 
             Spacer(minLength: 4)
 
-            if isHovered {
+            if isHovered && !isInlineRenaming {
                 Button {
                     store.presentCommandBar(mode: .newTabInFolder(folder.id))
                 } label: {

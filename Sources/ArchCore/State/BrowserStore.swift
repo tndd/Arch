@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import SwiftUI
 @preconcurrency import Translation
 @preconcurrency import WebKit
 
@@ -79,6 +80,8 @@ public final class BrowserStore {
     public var isFolderEditorPresented: Bool = false
     public var editingFolderID: UUID?
     public var newFolderParentID: UUID?
+    /// When set, the corresponding folder row renders an inline auto-focused text field (Arc-style).
+    public var inlineRenamingFolderID: UUID?
 
     public var isHistoryDrawerPresented: Bool = false
     public var history: [HistoryEntry] = []
@@ -501,7 +504,8 @@ public final class BrowserStore {
         }
     }
 
-    /// Arc-style Cmd+D: pins the active Today tab into the Space's Pinned section (or unpins it back to Today).
+    /// Arc-style Cmd+D: pins the active Today tab into the Space's Pinned section (or unpins it back to Today)
+    /// with a smooth vertical flight animation.
     public func togglePinActiveTab() {
         guard let tab = activeTab else { return }
         togglePin(tabID: tab.id)
@@ -515,19 +519,21 @@ public final class BrowserStore {
     }
 
     public func togglePin(tabID: UUID) {
-        for sIdx in spaces.indices {
-            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
-                let newPinned = !spaces[sIdx].tabs[tIdx].isPinned
-                spaces[sIdx].tabs[tIdx].isPinned = newPinned
-                if newPinned {
-                    spaces[sIdx].tabs[tIdx].isFavorite = false
-                    spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
-                } else {
-                    spaces[sIdx].tabs[tIdx].folderID = nil
-                    spaces[sIdx].tabs[tIdx].pinnedURLString = nil
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            for sIdx in spaces.indices {
+                if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
+                    let newPinned = !spaces[sIdx].tabs[tIdx].isPinned
+                    spaces[sIdx].tabs[tIdx].isPinned = newPinned
+                    if newPinned {
+                        spaces[sIdx].tabs[tIdx].isFavorite = false
+                        spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
+                    } else {
+                        spaces[sIdx].tabs[tIdx].folderID = nil
+                        spaces[sIdx].tabs[tIdx].pinnedURLString = nil
+                    }
+                    scheduleSave()
+                    return
                 }
-                scheduleSave()
-                return
             }
         }
     }
@@ -781,16 +787,33 @@ public final class BrowserStore {
         scheduleSave()
     }
 
+    /// Arc-style inline folder creation: immediately inserts "Untitled" into the sidebar
+    /// and enters inline rename mode with all text selected (no modal popup sheet).
     public func presentNewFolderSheet(parentFolderID: UUID? = nil) {
-        editingFolderID = nil
-        newFolderParentID = parentFolderID
-        isFolderEditorPresented = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            let folder = createFolder(name: "Untitled", parentFolderID: parentFolderID)
+            inlineRenamingFolderID = folder.id
+        }
     }
 
     public func presentRenameFolderSheet(folderID: UUID) {
-        editingFolderID = folderID
-        newFolderParentID = nil
-        isFolderEditorPresented = true
+        inlineRenamingFolderID = folderID
+    }
+
+    public func commitInlineFolderRename(folderID: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            renameFolder(id: folderID, name: trimmed)
+        }
+        if inlineRenamingFolderID == folderID {
+            inlineRenamingFolderID = nil
+        }
+    }
+
+    public func cancelInlineFolderRename(folderID: UUID) {
+        if inlineRenamingFolderID == folderID {
+            inlineRenamingFolderID = nil
+        }
     }
 
     // MARK: - Navigation & DRM Handoff
@@ -1115,7 +1138,7 @@ public final class BrowserStore {
             tabDetectedLanguages.removeValue(forKey: tabID)
             return
         }
-        guard let managed = managedTabs[tabID] else { return }
+        guard managedTabs[tabID] != nil else { return }
 
         Task { @MainActor [weak self] in
             // Wait briefly for SPA hydration before sampling text
