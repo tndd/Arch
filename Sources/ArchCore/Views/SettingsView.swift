@@ -126,6 +126,15 @@ public struct SettingsView: View {
                     get: { store.appearanceSettings.useOverlayScrollbars },
                     set: { enabled in store.updateAppearance { $0.useOverlayScrollbars = enabled } }
                 ))
+
+                Picker("Translate To (On-Device)", selection: Binding(
+                    get: { store.appearanceSettings.translationTargetLanguage },
+                    set: { code in store.updateAppearance { $0.translationTargetLanguage = code } }
+                )) {
+                    ForEach(TranslationLanguageOption.supportedTargets) { lang in
+                        Text(lang.displayName).tag(lang.code)
+                    }
+                }
             }
 
             Section {

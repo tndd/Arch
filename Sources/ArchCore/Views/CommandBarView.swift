@@ -93,6 +93,9 @@ public struct CommandBarView: View {
             .action(id: "new-folder", title: "New Folder (⌘⇧F)", icon: "folder.badge.plus") {
                 store.presentNewFolderSheet(parentFolderID: nil)
             },
+            .action(id: "translate-page", title: "Translate Page On-Device (⌘⇧T)", icon: "translate") {
+                store.toggleOrTranslateActiveTab()
+            },
             .action(id: "toggle-dark", title: "Toggle Forced Dark Mode (⌘⇧D)", icon: "moon.fill") {
                 store.toggleDarkModeQuick()
             },

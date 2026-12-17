@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+@preconcurrency import Translation
 @preconcurrency import WebKit
 
 public struct PersistedBrowserState: Codable, Sendable {
@@ -86,6 +87,20 @@ public final class BrowserStore {
 
     /// Tracks which tab IDs currently have live WKWebViews in memory (for Arc-style pinned tab sleep indicator).
     public var loadedTabIDs: Set<UUID> = []
+
+    /// On-device Apple Translation framework state
+    public var translationConfiguration: TranslationSession.Configuration?
+    public var tabTranslationStates: [UUID: PageTranslationStatus] = [:]
+
+    private struct PendingTranslationJob {
+        let tabID: UUID
+        let segments: [ExtractedTextSegment]
+        let sourceCode: String
+        let targetCode: String
+    }
+
+    @ObservationIgnored
+    private var pendingTranslationJob: PendingTranslationJob?
 
     @ObservationIgnored
     private var managedTabs: [UUID: ManagedWebTab] = [:]
@@ -262,6 +277,13 @@ public final class BrowserStore {
         if didChange {
             scheduleSave()
         }
+        if let urlString, !urlString.isEmpty {
+            // Clear stale translation banner when tab navigates to another URL
+            if case .translated = tabTranslationStates[tabID] {
+                tabTranslationStates[tabID] = .idle
+            }
+        }
+
         if let finalURL = updatedURL, !finalURL.isEmpty {
             if let managed = managedTabs[tabID] {
                 let targetZoom = effectivePageZoom(forHost: URLResolver.host(for: URL(string: finalURL)))
@@ -1011,6 +1033,151 @@ public final class BrowserStore {
             )
             managed.applyOverlayScrollbarLive(isEnabled: enabled)
         }
+    }
+
+    // MARK: - On-Device Page Translation (Apple Translation.framework)
+
+    public var activeTabTranslationStatus: PageTranslationStatus {
+        guard let tabID = activeTab?.id else { return .idle }
+        return tabTranslationStates[tabID] ?? .idle
+    }
+
+    public func toggleOrTranslateActiveTab(targetLanguageCode: String? = nil) {
+        guard let tab = activeTab else { return }
+        if case .translated = tabTranslationStates[tab.id] {
+            if targetLanguageCode == nil {
+                restoreOriginalActiveTab()
+                return
+            }
+        }
+        requestPageTranslation(targetLanguageCode: targetLanguageCode ?? appearanceSettings.translationTargetLanguage)
+    }
+
+    public func requestPageTranslation(targetLanguageCode: String? = nil) {
+        guard let tab = activeTab,
+              let managed = activeManagedTab else { return }
+
+        let targetCode = targetLanguageCode ?? appearanceSettings.translationTargetLanguage
+        let tabID = tab.id
+        tabTranslationStates[tabID] = .extracting
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let rawResult = try await managed.webView.evaluateJavaScript(PageTranslationEngine.extractSegmentsJS)
+                guard let jsonString = rawResult as? String,
+                      let data = jsonString.data(using: .utf8),
+                      let segments = try? JSONDecoder().decode([ExtractedTextSegment].self, from: data),
+                      !segments.isEmpty else {
+                    self.tabTranslationStates[tabID] = .idle
+                    self.showToast("No translatable text found")
+                    return
+                }
+
+                let detectedSource = PageTranslationEngine.detectLanguageCode(from: segments)
+                let normalizedTarget = PageTranslationEngine.normalizeLanguageCode(targetCode)
+
+                if detectedSource.lowercased() == normalizedTarget.lowercased() {
+                    self.tabTranslationStates[tabID] = .idle
+                    let langName = PageTranslationEngine.languageDisplayName(for: normalizedTarget)
+                    self.showToast("Page is already in \(langName)")
+                    return
+                }
+
+                self.pendingTranslationJob = PendingTranslationJob(
+                    tabID: tabID,
+                    segments: segments,
+                    sourceCode: detectedSource,
+                    targetCode: normalizedTarget
+                )
+
+                let sourceLang = Locale.Language(identifier: detectedSource)
+                let targetLang = Locale.Language(identifier: normalizedTarget)
+                self.tabTranslationStates[tabID] = .translating(
+                    completed: 0,
+                    total: segments.count,
+                    sourceCode: detectedSource,
+                    targetCode: normalizedTarget
+                )
+
+                if var existing = self.translationConfiguration,
+                   existing.source == sourceLang,
+                   existing.target == targetLang {
+                    existing.invalidate()
+                    self.translationConfiguration = existing
+                } else {
+                    self.translationConfiguration = TranslationSession.Configuration(
+                        source: sourceLang,
+                        target: targetLang
+                    )
+                }
+            } catch {
+                self.tabTranslationStates[tabID] = .failed("Failed to read page text")
+                self.showToast("Translation failed")
+            }
+        }
+    }
+
+    public func runPendingTranslation(using session: TranslationSession) async {
+        guard let job = pendingTranslationJob else { return }
+        pendingTranslationJob = nil
+
+        guard let managed = managedTabs[job.tabID] else {
+            tabTranslationStates[job.tabID] = .idle
+            return
+        }
+
+        do {
+            try await session.prepareTranslation()
+
+            let chunkSize = 80
+            var translatedCount = 0
+            let total = job.segments.count
+
+            var start = 0
+            while start < total {
+                let end = min(start + chunkSize, total)
+                let slice = Array(job.segments[start..<end])
+                let translated = try await PageTranslationEngine.translateChunk(slice, using: session)
+                let pairs = translated.map { (id: $0.id, translated: $0.translated) }
+
+                let patchJS = PageTranslationEngine.applyTranslationsJS(pairs)
+                if !patchJS.isEmpty {
+                    _ = try? await managed.webView.evaluateJavaScript(patchJS)
+                }
+
+                translatedCount += pairs.count
+                tabTranslationStates[job.tabID] = .translating(
+                    completed: min(end, total),
+                    total: total,
+                    sourceCode: job.sourceCode,
+                    targetCode: job.targetCode
+                )
+                start = end
+            }
+
+            tabTranslationStates[job.tabID] = .translated(
+                sourceCode: job.sourceCode,
+                targetCode: job.targetCode,
+                count: translatedCount
+            )
+            showToast("Translated (\(job.sourceCode.uppercased()) → \(job.targetCode.uppercased()))")
+        } catch {
+            tabTranslationStates[job.tabID] = .failed(error.localizedDescription)
+            showToast("Translation unavailable: check language pack")
+        }
+    }
+
+    public func restoreOriginalActiveTab() {
+        guard let tab = activeTab, let managed = managedTabs[tab.id] else { return }
+        managed.webView.evaluateJavaScript(PageTranslationEngine.restoreOriginalJS, completionHandler: nil)
+        tabTranslationStates[tab.id] = .idle
+        showToast("Restored original text")
+    }
+
+    public func dismissTranslationBannerForActiveTab() {
+        guard let tab = activeTab else { return }
+        tabTranslationStates[tab.id] = .idle
     }
 
     // MARK: - Page Zoom (Cmd+ / Cmd- / Cmd+0)

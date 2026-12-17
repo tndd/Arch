@@ -129,6 +129,8 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
     public var defaultPageZoom: Double
     /// Use floating overlay scrollbars instead of dedicated scrollbar lanes on web pages.
     public var useOverlayScrollbars: Bool
+    /// Default target language code for on-device page translation (e.g. "ja", "en").
+    public var translationTargetLanguage: String
     /// Tracks UI scale calibration migrations so old saved states automatically adopt the new 100% baseline.
     public var calibrationVersion: Int
 
@@ -139,6 +141,7 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         bezelThickness: Double = 6.0,
         defaultPageZoom: Double = 1.0,
         useOverlayScrollbars: Bool = true,
+        translationTargetLanguage: String = "ja",
         calibrationVersion: Int = AppearanceSettings.currentCalibrationVersion
     ) {
         self.sidebarFontSize = sidebarFontSize
@@ -147,11 +150,12 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         self.bezelThickness = bezelThickness
         self.defaultPageZoom = defaultPageZoom
         self.useOverlayScrollbars = useOverlayScrollbars
+        self.translationTargetLanguage = translationTargetLanguage
         self.calibrationVersion = calibrationVersion
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom, useOverlayScrollbars, calibrationVersion
+        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom, useOverlayScrollbars, translationTargetLanguage, calibrationVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -175,6 +179,7 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
         self.bezelThickness = try c.decodeIfPresent(Double.self, forKey: .bezelThickness) ?? 6.0
         self.defaultPageZoom = try c.decodeIfPresent(Double.self, forKey: .defaultPageZoom) ?? 1.0
         self.useOverlayScrollbars = try c.decodeIfPresent(Bool.self, forKey: .useOverlayScrollbars) ?? true
+        self.translationTargetLanguage = try c.decodeIfPresent(String.self, forKey: .translationTargetLanguage) ?? "ja"
         self.calibrationVersion = Self.currentCalibrationVersion
     }
 }

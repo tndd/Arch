@@ -223,7 +223,68 @@ public struct SiteControlPopoverView: View {
                 .buttonStyle(.plain)
                 .help("Adjust Dark Mode sliders")
             }
+
+            // Local On-Device Page Translation Row
+            translationControlRow
         }
         .padding(14)
+    }
+
+    private var translationControlRow: some View {
+        let status = store.activeTabTranslationStatus
+        let isTranslated: Bool = {
+            if case .translated = status { return true }
+            return false
+        }()
+        let isBusy: Bool = {
+            switch status {
+            case .extracting, .translating: return true
+            default: return false
+            }
+        }()
+
+        return HStack(spacing: 10) {
+            Image(systemName: "translate")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(isTranslated ? .blue : .secondary)
+                .frame(width: 26, height: 26)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Local Translate")
+                    .font(.system(size: 12.5, weight: .medium))
+                Picker("", selection: Binding(
+                    get: { store.appearanceSettings.translationTargetLanguage },
+                    set: { code in store.updateAppearance { $0.translationTargetLanguage = code } }
+                )) {
+                    ForEach(TranslationLanguageOption.supportedTargets) { lang in
+                        Text(lang.displayName).tag(lang.code)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.mini)
+                .frame(maxWidth: 140, alignment: .leading)
+            }
+
+            Spacer()
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isTranslated {
+                Button("Original") {
+                    store.restoreOriginalActiveTab()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("Translate") {
+                    store.requestPageTranslation()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.activeURL == nil)
+            }
+        }
     }
 }

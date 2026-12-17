@@ -17,6 +17,8 @@ let package = Package(
             path: "Sources/ArchCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("NaturalLanguage"),
+                .linkedFramework("Translation"),
                 .linkedFramework("WebKit")
             ]
         ),

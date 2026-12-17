@@ -163,6 +163,11 @@ struct ArchApp: App {
                     store.toggleAdBlockForCurrentSite()
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
+
+                Button("Translate Page (On-Device)") {
+                    store.toggleOrTranslateActiveTab()
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
             }
 
             CommandMenu("Spaces") {

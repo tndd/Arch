@@ -63,5 +63,6 @@ open dist/Arch.app
 | `⌘⇧O` | Open Current Page in Safari (DRM Handoff) |
 | `⌘⇧D` | Quick Toggle Forced Dark Mode |
 | `⌘⇧B` | Toggle Ad Blocker on Current Site |
+| `⌘⇧T` | Translate Current Page On-Device / Show Original |
 | `⌘1`–`⌘9` | Switch Tab in Current Space |
 | `⌃1`–`⌃9` | Switch Space |

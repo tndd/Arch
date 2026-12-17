@@ -239,6 +239,19 @@ struct ArchCheck {
             enabledSB.contains("attachShadow") && enabledSB.contains("scrollbar-width: none") && disabledSB.contains("remove()")
         )
 
+        // 10. On-device language detection & DOM translation patch generation
+        let enDetected = PageTranslationEngine.detectLanguageCode(from: [
+            ExtractedTextSegment(id: "0", text: "Welcome to the Swift programming language documentation for macOS.")
+        ])
+        let jaDetected = PageTranslationEngine.detectLanguageCode(from: [
+            ExtractedTextSegment(id: "0", text: "これはmacOS向けのネイティブブラウザアプリケーションです。")
+        ])
+        let patchJS = PageTranslationEngine.applyTranslationsJS([(id: "0", translated: "こんにちは")])
+        check(
+            "PageTranslationEngine detects languages locally and builds DOM patch JS",
+            enDetected == "en" && jaDetected == "ja" && patchJS.contains("こんにちは")
+        )
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)
