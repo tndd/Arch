@@ -9,7 +9,7 @@ public struct CompiledAdBlockRules: Sendable {
 }
 
 public enum AdBlockEngine {
-    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v4"
+    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v5"
 
     public static let defaultAdDomains: [String] = [
         // Global major ad networks
@@ -106,14 +106,15 @@ public enum AdBlockEngine {
         "adservice.google.com",
         "adservice.google.co.jp",
         "imasdk.googleapis.com",
-        "s0.2mdn.net"
+        "s0.2mdn.net",
+        "google-analytics.com",
+        "analytics.google.com",
+        "googletagmanager.com"
     ]
 
     /// First-party & specialized ad endpoints that do not trip YouTube's anti-adblock delay.
     /// Note: WebKit regex engine does not support disjunctions (`|`).
-    public static let specializedURLFilters: [String] = [
-        "^https?://([^/]+\\.)?youtube\\.com/get_midroll_info"
-    ]
+    public static let specializedURLFilters: [String] = []
 
     public static let defaultTrackerDomains: [String] = [
         "google-analytics.com",
@@ -268,7 +269,7 @@ public enum AdBlockEngine {
             ])
         }
 
-        func appendCSSHide(_ selector: String, ifDomains: [String]? = nil) {
+        func appendCSSHide(_ selector: String, ifDomains: [String]? = nil, extraUnlessDomains: [String] = []) {
             let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII) else { return }
             var trigger: [String: Any] = [
@@ -276,8 +277,14 @@ public enum AdBlockEngine {
             ]
             if let ifDomains, !ifDomains.isEmpty {
                 trigger["if-domain"] = ifDomains
-            } else if !unlessDomains.isEmpty {
-                trigger["unless-domain"] = unlessDomains
+            } else {
+                var excluded = unlessDomains
+                for d in extraUnlessDomains where !excluded.contains(d) {
+                    excluded.append(d)
+                }
+                if !excluded.isEmpty {
+                    trigger["unless-domain"] = excluded
+                }
             }
             rules.append([
                 "trigger": trigger,
@@ -370,7 +377,9 @@ public enum AdBlockEngine {
 
         if !cosmeticSelectors.isEmpty {
             let uniqueSelectors = Array(NSOrderedSet(array: cosmeticSelectors)) as? [String] ?? cosmeticSelectors
-            appendCSSHide(uniqueSelectors.joined(separator: ", "))
+            // Exclude YouTube from generic cosmetic selectors (.ad-container, .adsbygoogle, .ad-banner, etc.)
+            // because YouTube injects hidden bait elements with those exact classes to detect ad blockers.
+            appendCSSHide(uniqueSelectors.joined(separator: ", "), extraUnlessDomains: ["*youtube.com", "*youtu.be"])
             cosmeticSelectors = uniqueSelectors
         }
 
@@ -483,14 +492,8 @@ public enum AdBlockEngine {
                     }
                     for (const key of AD_KEYS) {
                         if (Object.prototype.hasOwnProperty.call(obj, key)) {
-                            const val = obj[key];
-                            if (Array.isArray(val) && val.length > 0) {
-                                obj[key] = [];
-                                pruned = true;
-                            } else if (val && !Array.isArray(val)) {
-                                delete obj[key];
-                                pruned = true;
-                            }
+                            delete obj[key];
+                            pruned = true;
                         }
                     }
                     if (obj.playerResponse && typeof obj.playerResponse === 'object') {
@@ -625,13 +628,36 @@ public enum AdBlockEngine {
                     }, 'stringify');
                 } catch (_) {}
 
-                // Hook YouTube's snackbar ("Experiencing interruptions?") and stall byte signal
+                // Hook YouTube's snackbar ("Experiencing interruptions?" / "再生が中断されていますか？") and stall byte signal
+                function dismissInterruptionToast() {
+                    try {
+                        const candidates = document.querySelectorAll(
+                            'tp-yt-paper-toast, yt-notification-action-renderer, .ytSnackbarContainerOpened, snackbar-view-model, yt-snackbar-view-model, .ytp-ad-message-container'
+                        );
+                        for (const el of candidates) {
+                            const txt = el.textContent || '';
+                            const hasHelpLink = !!el.querySelector('a[href*="3037019"]');
+                            if (hasHelpLink || /再生が中断|experiencing interruptions/i.test(txt)) {
+                                el.style.setProperty('display', 'none', 'important');
+                                el.style.setProperty('opacity', '0', 'important');
+                                el.style.setProperty('pointer-events', 'none', 'important');
+                                const parentToast = el.closest('tp-yt-paper-toast, yt-notification-action-renderer, .ytSnackbarContainerOpened, snackbar-view-model, yt-snackbar-view-model');
+                                if (parentToast && parentToast !== el) {
+                                    parentToast.style.setProperty('display', 'none', 'important');
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+
                 try {
                     const origMapHas = Map.prototype.has;
                     const proxiedMapHas = new Proxy(origMapHas, {
                         apply(target, thisArg, args) {
-                            if (args?.[0] === 'onSnackbarMessage' && !stallTriggered) {
-                                markStallIfNeeded();
+                            if (args?.[0] === 'onSnackbarMessage') {
+                                if (!stallTriggered) markStallIfNeeded();
+                                queueMicrotask(dismissInterruptionToast);
+                                setTimeout(dismissInterruptionToast, 80);
                             }
                             return Reflect.apply(target, thisArg, args);
                         }
@@ -658,6 +684,8 @@ public enum AdBlockEngine {
                 } catch (_) {}
 
                 // 5) Intercept fetch() AND XMLHttpRequest for /player, /get_watch, /next, /playlist, /resolve_url
+                // Uses raw text key-renaming ("adPlacements"/"adSlots" -> "no_ads") matching uBO trusted-rpfr,
+                // which works cleanly on BOTH JSON (/player) and multipart streams (/get_watch) without JSON.parse overhead.
                 const YT_JSON_URL_RE = /\\/youtubei\\/v1\\/(player|get_watch|next|navigation\\/resolve_url)|\\/playlist\\?|\\/watch\\?/;
                 try {
                     const origFetch = window.fetch;
@@ -666,17 +694,23 @@ public enum AdBlockEngine {
                         const response = await origFetch.apply(this, args);
                         if (YT_JSON_URL_RE.test(reqUrl)) {
                             try {
-                                const cloned = response.clone();
-                                const json = await cloned.json();
-                                if (pruneYouTubeObject(json)) {
-                                    reportBlocked(1);
-                                    const headers = new Headers(response.headers);
-                                    headers.delete('content-length');
-                                    return new Response(JSON.stringify(json), {
-                                        status: response.status,
-                                        statusText: response.statusText,
-                                        headers
-                                    });
+                                const ct = (response.headers.get('content-type') || '').toLowerCase();
+                                if (ct.includes('json') || ct.includes('text') || ct.includes('multipart') || !ct) {
+                                    const cloned = response.clone();
+                                    const text = await cloned.text();
+                                    if (text.includes('"adPlacements"') || text.includes('"adSlots"')) {
+                                        const patched = text
+                                            .replace(/"adPlacements"/g, '"no_ads"')
+                                            .replace(/"adSlots"/g, '"no_ads"');
+                                        reportBlocked(1);
+                                        const headers = new Headers(response.headers);
+                                        headers.delete('content-length');
+                                        return new Response(patched, {
+                                            status: response.status,
+                                            statusText: response.statusText,
+                                            headers
+                                        });
+                                    }
                                 }
                             } catch (_) {}
                         }
@@ -798,6 +832,7 @@ public enum AdBlockEngine {
 
                 function handleYouTubePlayerAd() {
                     runStallRecoveryAndSSAP();
+                    dismissInterruptionToast();
 
                     const player = document.querySelector('#movie_player, .html5-video-player');
                     if (!player) return;
@@ -896,6 +931,12 @@ public enum AdBlockEngine {
                         ytd-companion-slot-renderer, ytd-statement-banner-renderer,
                         ytd-mealbar-promo-renderer, ytd-enforcement-message-view-model,
                         #toast:has(> #text-container > yt-formatted-string#text.yt-notification-action-renderer),
+                        tp-yt-paper-toast:has(a[href*="3037019"]),
+                        yt-notification-action-renderer:has(a[href*="3037019"]),
+                        .ytSnackbarContainerOpened:has(a[href*="3037019"]),
+                        .ytSnackbarContainerOpened:has(> .snackbarViewModelSwipeable > .snackbarViewModelEngagementBarWrapper .ytAttributedStringWhiteSpacePreWrap[style]),
+                        snackbar-view-model:has(a[href*="3037019"]),
+                        yt-snackbar-view-model:has(a[href*="3037019"]),
                         .ytp-ad-overlay-container, .ytp-ad-message-container,
                         .ytp-ad-text-overlay, .ytp-ad-player-overlay-instream-info {
                             display: none !important;
@@ -952,14 +993,24 @@ public enum AdBlockEngine {
                         syncAdBurstTimer();
                     });
 
-                    const player = document.querySelector('#movie_player, .html5-video-player');
-                    if (player) {
-                        ytObserver.observe(player, { attributes: true, attributeFilter: ['class'], childList: true });
-                    } else if (document.documentElement) {
-                        ytObserver.observe(document.documentElement, { childList: true, subtree: true });
+                    function bindObservers() {
+                        ytObserver.disconnect();
+                        const player = document.querySelector('#movie_player, .html5-video-player');
+                        const popupContainer = document.querySelector('ytd-popup-container');
+                        if (player) {
+                            ytObserver.observe(player, { attributes: true, attributeFilter: ['class'], childList: true });
+                            if (popupContainer) {
+                                ytObserver.observe(popupContainer, { childList: true, subtree: true });
+                            }
+                        } else if (document.documentElement) {
+                            ytObserver.observe(document.documentElement, { childList: true, subtree: true });
+                        }
                     }
 
+                    bindObservers();
+
                     document.addEventListener('yt-navigate-finish', () => {
+                        bindObservers();
                         scheduleYouTubeAdCheck();
                         syncAdBurstTimer();
                     }, { passive: true });
@@ -976,6 +1027,10 @@ public enum AdBlockEngine {
                 } else {
                     attachYouTubeObserver();
                 }
+
+                // Skip generic cosmetic `sweep()` on YouTube so generic bait elements (.ad-container,
+                // .adsbygoogle, .ad-banner) are never given inline `display: none` styles.
+                return;
             }
 
             // =================================================================
