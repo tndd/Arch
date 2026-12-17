@@ -13,6 +13,8 @@ public final class TabRuntimeState {
     public var canGoBack: Bool = false
     public var canGoForward: Bool = false
     public var blockedCount: Int = 0
+    /// True when the loaded page currently displays a visible login / password / username input form.
+    public var hasLoginInput: Bool = false
 
     public init(title: String = "New Tab", url: URL? = nil) {
         self.title = title
@@ -468,6 +470,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         runtime.blockedCount = 0
+        runtime.hasLoginInput = false
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -526,8 +529,15 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         alert.messageText = frame.request.url?.host ?? "Arch"
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
-        alert.runModal()
-        completionHandler()
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { _ in
+                Task { @MainActor in
+                    completionHandler()
+                }
+            }
+        } else {
+            completionHandler()
+        }
     }
 
     public func webView(
@@ -541,8 +551,16 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
-        let response = alert.runModal()
-        completionHandler(response == .alertFirstButtonReturn)
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in
+                let accepted = (response == .alertFirstButtonReturn)
+                Task { @MainActor in
+                    completionHandler(accepted)
+                }
+            }
+        } else {
+            completionHandler(false)
+        }
     }
 
     // MARK: - WKScriptMessageHandler
@@ -601,13 +619,21 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
         if message.name == "archAutofill",
            let body = message.body as? [String: Any],
-           (body["action"] as? String) == "credentialsSubmitted",
-           let url = body["url"] as? String,
-           let host = body["host"] as? String,
-           let password = body["password"] as? String {
-            let title = (body["title"] as? String) ?? host
-            let username = (body["username"] as? String) ?? ""
-            onCredentialsSubmitted?(url, host, title, username, password)
+           let action = body["action"] as? String {
+            if action == "loginFormPresence", let present = body["hasLoginForm"] as? Bool {
+                if runtime.hasLoginInput != present {
+                    runtime.hasLoginInput = present
+                }
+                return
+            }
+            if action == "credentialsSubmitted",
+               let url = body["url"] as? String,
+               let host = body["host"] as? String,
+               let password = body["password"] as? String {
+                let title = (body["title"] as? String) ?? host
+                let username = (body["username"] as? String) ?? ""
+                onCredentialsSubmitted?(url, host, title, username, password)
+            }
         }
     }
 }

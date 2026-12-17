@@ -258,7 +258,22 @@ public enum BitwardenKeychain {
     }
 
     public static var hasSavedUnlockCredentials: Bool {
-        loadSession() != nil || loadMasterPassword() != nil
+        hasValue(account: sessionAccount) || hasValue(account: masterAccount)
+    }
+
+    /// Checks Keychain item presence using attributes-only query (`kSecReturnAttributes`),
+    /// avoiding secret decryption and preventing macOS Keychain ACL prompts during SwiftUI renders.
+    private static func hasValue(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return status == errSecSuccess
     }
 
     private static func saveValue(_ value: String, account: String) {

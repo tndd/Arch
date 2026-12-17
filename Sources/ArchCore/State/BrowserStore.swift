@@ -178,6 +178,7 @@ public final class BrowserStore {
     public var isBitwardenUnlocked: Bool = false
     public var isBitwardenBusy: Bool = false
     public var bitwardenErrorMessage: String?
+    public var hasStoredBitwardenKeychainSession: Bool = BitwardenKeychain.hasSavedUnlockCredentials
     public var pendingWebAuthnPrompt: PendingWebAuthnPrompt?
     public var pendingSavePasswordPrompt: PendingSavePasswordPrompt?
 
@@ -308,6 +309,30 @@ public final class BrowserStore {
         let nowDark = Self.detectSystemDarkMode()
         if isSystemDarkMode != nowDark {
             isSystemDarkMode = nowDark
+        }
+    }
+
+    /// Called when macOS switches focus away from Arch (e.g. another app or Stage Manager).
+    /// Cleanly dismisses transient SwiftUI popovers so macOS never leaves an orphaned
+    /// NSPopover window intercepting mouse clicks upon returning to Arch.
+    public func handleAppWillResignActive() {
+        if isSiteControlPresented {
+            isSiteControlPresented = false
+        }
+        if isTranslationPopoverPresented {
+            isTranslationPopoverPresented = false
+        }
+    }
+
+    /// Called when Arch returns to the foreground. Ensures the main window accepts mouse events,
+    /// refreshes macOS Light/Dark state, and resumes any deeply suspended active tab.
+    public func handleAppDidBecomeActive() {
+        refreshSystemDarkMode()
+        resumeActiveTabIfNeeded()
+        for window in NSApp.windows where window.isVisible && !(window is NSPanel) {
+            if window.ignoresMouseEvents {
+                window.ignoresMouseEvents = false
+            }
         }
     }
 
@@ -1483,10 +1508,12 @@ public final class BrowserStore {
                     )
                 }
             case .prompt:
-                if self.activeTab?.id == tabID,
+                if NSApp?.isActive == true,
+                   self.activeTab?.id == tabID,
                    let currentHost,
                    !self.dismissedPromptDomains.contains(currentHost),
-                   !self.isCommandBarPresented {
+                   !self.isCommandBarPresented,
+                   !self.isSiteControlPresented {
                     self.isTranslationPopoverPresented = true
                 }
             case .iconOnly, .off:
@@ -1917,8 +1944,8 @@ public final class BrowserStore {
         BitwardenBridge.resolveCLIPath(customPath: bitwardenSettings.cliPath)
     }
 
-    public var hasStoredBitwardenKeychainSession: Bool {
-        BitwardenKeychain.hasSavedUnlockCredentials
+    public func refreshBitwardenKeychainState() {
+        hasStoredBitwardenKeychainSession = BitwardenKeychain.hasSavedUnlockCredentials
     }
 
     public var matchingBitwardenItemsForActiveSite: [BitwardenVaultItem] {
@@ -1951,6 +1978,7 @@ public final class BrowserStore {
         mutate(&bitwardenSettings)
         if !bitwardenSettings.rememberSessionInKeychain {
             BitwardenKeychain.deleteAll()
+            refreshBitwardenKeychainState()
         }
         for managed in managedTabs.values {
             managed.updateUserScripts(
@@ -2008,6 +2036,7 @@ public final class BrowserStore {
             if bitwardenSettings.rememberSessionInKeychain {
                 BitwardenKeychain.saveSession(session)
                 BitwardenKeychain.saveMasterPassword(masterPassword)
+                refreshBitwardenKeychainState()
             }
             try await BitwardenBridge.sync(cliPath: cli, session: session)
             bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: session)
@@ -2024,12 +2053,19 @@ public final class BrowserStore {
             bitwardenErrorMessage = BitwardenError.cliNotFound.localizedDescription
             return
         }
-        guard BitwardenKeychain.hasSavedUnlockCredentials else {
+        refreshBitwardenKeychainState()
+        guard hasStoredBitwardenKeychainSession else {
             bitwardenErrorMessage = "初回のみマスターパスワードでアンロックすると、次回から Touch ID で開けます。"
             return
         }
         let shouldRestorePopover = reopenSiteControlOnPasswords || isSiteControlPresented
         let targetTab: SiteControlTab = reopenSiteControlOnPasswords ? .passwords : siteControlActiveTab
+
+        // Explicitly close the SwiftUI popover BEFORE launching the system Touch ID dialog
+        // so its `isPresented` state transitions cleanly `false -> true` when we restore it afterwards.
+        if isSiteControlPresented {
+            isSiteControlPresented = false
+        }
 
         isBitwardenBusy = true
         bitwardenErrorMessage = nil
@@ -2051,6 +2087,7 @@ public final class BrowserStore {
             if activeSession == nil, let savedMaster = BitwardenKeychain.loadMasterPassword(), !savedMaster.isEmpty {
                 let refreshed = try await BitwardenBridge.unlock(cliPath: cli, masterPassword: savedMaster)
                 BitwardenKeychain.saveSession(refreshed)
+                refreshBitwardenKeychainState()
                 activeSession = refreshed
             }
 
@@ -2066,12 +2103,24 @@ public final class BrowserStore {
             await refreshBitwardenStatus()
             showToast("Bitwarden unlocked with Touch ID")
 
-            // Restore the Site Control popover cleanly if macOS's Touch ID sheet caused the transient NSPopover to dismiss
+            // Restore the Site Control popover cleanly on the Passwords tab after Touch ID finishes.
             if shouldRestorePopover {
                 siteControlActiveTab = targetTab
+                isSiteControlPresented = false
                 NSApp.activate(ignoringOtherApps: true)
-                try? await Task.sleep(for: .milliseconds(120))
-                isSiteControlPresented = true
+                if let mainWindow = NSApp.windows.first(where: { $0.isVisible && !$0.isMiniaturized && !($0 is NSPanel) }) {
+                    mainWindow.ignoresMouseEvents = false
+                    mainWindow.makeKeyAndOrderFront(nil)
+                }
+                for _ in 0..<10 {
+                    try? await Task.sleep(for: .milliseconds(70))
+                    if NSApp.isActive { break }
+                }
+                if NSApp.isActive {
+                    // Brief extra settle tick after activation so SwiftUI anchors NSPopover cleanly
+                    try? await Task.sleep(for: .milliseconds(60))
+                    isSiteControlPresented = true
+                }
             }
         } catch {
             bitwardenErrorMessage = error.localizedDescription
@@ -2112,6 +2161,7 @@ public final class BrowserStore {
         isBitwardenUnlocked = false
         bitwardenErrorMessage = nil
         BitwardenKeychain.deleteAll()
+        refreshBitwardenKeychainState()
         if let cli = resolvedBitwardenCLIPath {
             await BitwardenBridge.lock(cliPath: cli)
             await refreshBitwardenStatus()

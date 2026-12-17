@@ -35,10 +35,15 @@ private final class SidebarDragSession {
         return true
     }
 
-    func endDrag() {
+    func endDrag(animated: Bool = true) {
         monitorTask?.cancel()
         monitorTask = nil
-        withAnimation(.easeOut(duration: 0.14)) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.14)) {
+                draggingTabID = nil
+                draggingFolderID = nil
+            }
+        } else {
             draggingTabID = nil
             draggingFolderID = nil
         }
@@ -71,8 +76,15 @@ private struct TabLiveReorderDropDelegate: DropDelegate {
               dragSession.canSwapNow() else {
             return
         }
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+        let sourceIsFavorite = store.activeSpace.tabs.first(where: { $0.id == sourceID })?.isFavorite == true
+        let targetIsFavorite = store.activeSpace.tabs.first(where: { $0.id == targetTabID })?.isFavorite == true
+        if sourceIsFavorite && !targetIsFavorite {
+            // Avoid LazyVGrid fade-out ghost when moving directly from Favorites onto a Pinned/Today tab
             store.reorderOrMoveTab(sourceID, onto: targetTabID)
+        } else {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.reorderOrMoveTab(sourceID, onto: targetTabID)
+            }
         }
     }
 
@@ -130,8 +142,13 @@ private struct PinnedSectionDropDelegate: DropDelegate {
         if let sourceTabID = dragSession.draggingTabID,
            let tab = store.activeSpace.tabs.first(where: { $0.id == sourceTabID }),
            (!tab.isPinned || tab.isFavorite || tab.folderID != nil) {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            // Avoid LazyVGrid fade-out ghost when moving out of Favorites into Pinned
+            if tab.isFavorite {
                 store.moveTabToPinned(sourceTabID, folderID: nil, before: nil)
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    store.moveTabToPinned(sourceTabID, folderID: nil, before: nil)
+                }
             }
         } else if let sourceFolderID = dragSession.draggingFolderID,
                   let folder = store.activeSpace.folders.first(where: { $0.id == sourceFolderID }),
@@ -170,8 +187,12 @@ private struct TodaySectionDropDelegate: DropDelegate {
               dragSession.canSwapNow() else {
             return
         }
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+        if tab.isFavorite {
             store.moveTabToToday(sourceTabID, before: nil)
+        } else {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                store.moveTabToToday(sourceTabID, before: nil)
+            }
         }
     }
 
@@ -208,8 +229,12 @@ private struct FolderLiveDropDelegate: DropDelegate {
         } else if let sourceTabID = dragSession.draggingTabID,
                   let tab = store.activeSpace.tabs.first(where: { $0.id == sourceTabID }),
                   tab.folderID != targetFolderID {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            if tab.isFavorite {
                 store.moveTabToPinned(sourceTabID, folderID: targetFolderID, before: nil)
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    store.moveTabToPinned(sourceTabID, folderID: targetFolderID, before: nil)
+                }
             }
         }
     }
@@ -387,6 +412,7 @@ public struct SidebarView: View {
                             }
                         }
                         .contentShape(RoundedRectangle(cornerRadius: 10))
+                        .transition(.identity)
                         .onTapGesture {
                             store.selectTab(tab.id)
                         }
@@ -425,18 +451,13 @@ public struct SidebarView: View {
     }
 
     private func favoriteTileContent(tab: BrowserTab, isSelected: Bool, tileHeight: CGFloat, iconSize: CGFloat, palette: SidebarThemePalette) -> some View {
-        FaviconView(
+        FavoriteTileCardView(
             host: URLResolver.host(for: tab.url),
             fallbackText: tab.displayTitle,
-            size: iconSize,
-            isDarkBackground: palette.isDarkTheme
-        )
-        .frame(maxWidth: .infinity)
-        .frame(height: tileHeight)
-        .background(isSelected ? palette.activeSurfaceFill : palette.surfaceFill, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(isSelected ? palette.primaryText.opacity(0.28) : .clear, lineWidth: 1)
+            isSelected: isSelected,
+            tileHeight: tileHeight,
+            iconSize: iconSize,
+            palette: palette
         )
     }
 
@@ -763,6 +784,15 @@ private struct SidebarURLBarView: View {
     let uiScale: CGFloat
     let palette: SidebarThemePalette
 
+    private var activeRuntime: TabRuntimeState? {
+        guard let tab = store.activeTab else { return nil }
+        return store.runtimeState(for: tab.id)
+    }
+
+    private var shouldShowKeyIcon: Bool {
+        store.bitwardenSettings.isEnabled && (activeRuntime?.hasLoginInput ?? false)
+    }
+
     var body: some View {
         let isDarkActive = store.isDarkModeActiveForCurrentSite
         let translationStatus = store.activeTabTranslationStatus
@@ -776,8 +806,10 @@ private struct SidebarURLBarView: View {
             default: return false
             }
         }()
+        let showKey = shouldShowKeyIcon
+        let showTranslate = store.shouldShowURLBarTranslateIcon
 
-        HStack(spacing: 5) {
+        HStack(spacing: 3) {
             Text(store.activeHost ?? (store.activeURLString.isEmpty ? "Search or enter URL..." : store.activeURLString))
                 .font(.system(size: max(11, fontSize - 0.5), weight: .regular))
                 .lineLimit(1)
@@ -789,7 +821,80 @@ private struct SidebarURLBarView: View {
                     store.presentCommandBar(mode: .editCurrentURL)
                 }
 
-            if store.shouldShowURLBarTranslateIcon {
+            // Site Control (Sliders) + contextual Key icon (shown to the RIGHT of Sliders ONLY on login/password input pages)
+            HStack(spacing: 2) {
+                Button {
+                    if store.isSiteControlPresented && store.siteControlActiveTab != .passwords {
+                        store.isSiteControlPresented = false
+                    } else {
+                        store.siteControlActiveTab = .overview
+                        store.isSiteControlPresented = true
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11.5 * uiScale, weight: .medium))
+                            .foregroundStyle(
+                                (store.isSiteControlPresented && store.siteControlActiveTab != .passwords) || isDarkActive
+                                    ? palette.primaryText
+                                    : palette.secondaryText
+                            )
+                            .frame(width: 22, height: 20)
+                            .background(
+                                (store.isSiteControlPresented && store.siteControlActiveTab != .passwords)
+                                    ? palette.activeSurfaceFill
+                                    : .clear,
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                            .contentShape(Rectangle())
+
+                        if isDarkActive {
+                            Circle()
+                                .fill(Color.yellow)
+                                .frame(width: 5, height: 5)
+                                .offset(x: -1, y: 1)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Site Control Center (Ad Blocker, Dark Mode & Passwords)")
+
+                if showKey {
+                    Button {
+                        if store.isSiteControlPresented && store.siteControlActiveTab == .passwords {
+                            store.isSiteControlPresented = false
+                        } else {
+                            store.siteControlActiveTab = .passwords
+                            store.isSiteControlPresented = true
+                        }
+                    } label: {
+                        Image(systemName: store.isBitwardenUnlocked ? "key.fill" : "key")
+                            .font(.system(size: 11 * uiScale, weight: .medium))
+                            .foregroundStyle(
+                                (store.isSiteControlPresented && store.siteControlActiveTab == .passwords) || store.isBitwardenUnlocked
+                                    ? palette.primaryText
+                                    : palette.secondaryText
+                            )
+                            .frame(width: 22, height: 20)
+                            .background(
+                                (store.isSiteControlPresented && store.siteControlActiveTab == .passwords)
+                                    ? palette.activeSurfaceFill
+                                    : .clear,
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Bitwarden Passwords & Passkeys")
+                    .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .popover(isPresented: $store.isSiteControlPresented, arrowEdge: .trailing) {
+                SiteControlPopoverView(store: store)
+            }
+
+            // Contextual Translate icon (shown to the RIGHT of Settings/Key ONLY on translatable foreign-language pages)
+            if showTranslate {
                 Button {
                     store.isTranslationPopoverPresented.toggle()
                 } label: {
@@ -821,44 +926,89 @@ private struct SidebarURLBarView: View {
                 }
                 .transition(.scale.combined(with: .opacity))
             }
-
-            Button {
-                store.isSiteControlPresented.toggle()
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11.5 * uiScale, weight: .medium))
-                        .foregroundStyle(
-                            (store.isSiteControlPresented || isDarkActive)
-                                ? palette.primaryText
-                                : palette.secondaryText
-                        )
-                        .frame(width: 22, height: 20)
-                        .background(
-                            store.isSiteControlPresented ? palette.activeSurfaceFill : .clear,
-                            in: RoundedRectangle(cornerRadius: 5)
-                        )
-                        .contentShape(Rectangle())
-
-                    if isDarkActive {
-                        Circle()
-                            .fill(Color.yellow)
-                            .frame(width: 5, height: 5)
-                            .offset(x: -1, y: 1)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .help("Site Control Center (Passwords, Ad Blocker & Dark Mode)")
-            .popover(isPresented: $store.isSiteControlPresented, arrowEdge: .trailing) {
-                SiteControlPopoverView(store: store)
-            }
         }
         .padding(.leading, 10)
         .padding(.trailing, 6)
         .padding(.vertical, 6.5 * uiScale)
         .background(palette.surfaceFill, in: RoundedRectangle(cornerRadius: 8))
-        .animation(.easeInOut(duration: 0.16), value: store.shouldShowURLBarTranslateIcon)
+        .animation(.easeInOut(duration: 0.16), value: showTranslate)
+        .animation(.easeInOut(duration: 0.16), value: showKey)
+    }
+}
+
+// MARK: - Favorite Tile Card (Arc-style Favicon-Tinted Selected Border & Fill)
+
+private struct FavoriteTileCardView: View {
+    let host: String?
+    let fallbackText: String
+    let isSelected: Bool
+    let tileHeight: CGFloat
+    let iconSize: CGFloat
+    let palette: SidebarThemePalette
+
+    @State private var accentColor: Color?
+
+    private var resolvedAccent: Color {
+        if let accentColor {
+            return accentColor
+        }
+        if let host, !host.isEmpty,
+           let cached = FaviconCache.shared.accentColor(forHost: host, isDarkBackground: palette.isDarkTheme) {
+            return cached
+        }
+        return palette.primaryText.opacity(palette.isDarkTheme ? 0.52 : 0.36)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        FaviconView(
+            host: host,
+            fallbackText: fallbackText,
+            size: iconSize,
+            isDarkBackground: palette.isDarkTheme
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: tileHeight)
+        .background {
+            if isSelected {
+                ZStack {
+                    shape.fill(palette.activeSurfaceFill)
+                    shape.fill(resolvedAccent.opacity(palette.isDarkTheme ? 0.22 : 0.14))
+                }
+            } else {
+                shape.fill(palette.surfaceFill)
+            }
+        }
+        .overlay {
+            if isSelected {
+                shape.strokeBorder(
+                    resolvedAccent.opacity(palette.isDarkTheme ? 0.92 : 0.82),
+                    lineWidth: 2.0
+                )
+            }
+        }
+        .onAppear {
+            refreshAccentColor()
+        }
+        .onChange(of: host) { _, _ in
+            refreshAccentColor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .archFaviconDidUpdate)) { notification in
+            if let updatedHost = notification.object as? String,
+               let currentHost = host?.lowercased(),
+               updatedHost == currentHost {
+                refreshAccentColor()
+            }
+        }
+    }
+
+    private func refreshAccentColor() {
+        guard let host, !host.isEmpty else {
+            accentColor = nil
+            return
+        }
+        accentColor = FaviconCache.shared.accentColor(forHost: host, isDarkBackground: palette.isDarkTheme)
     }
 }
 

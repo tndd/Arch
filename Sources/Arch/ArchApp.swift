@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 final class ArchAppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (() -> Void)?
+    var onWillResignActive: (() -> Void)?
+    var onDidBecomeActive: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure SwiftPM-launched executable behaves like a foreground macOS GUI app
@@ -21,6 +23,14 @@ final class ArchAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        onWillResignActive?()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        onDidBecomeActive?()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -45,6 +55,12 @@ struct ArchApp: App {
                 .onAppear {
                     appDelegate.onWillTerminate = { [store] in
                         store.saveImmediately()
+                    }
+                    appDelegate.onWillResignActive = { [store] in
+                        store.handleAppWillResignActive()
+                    }
+                    appDelegate.onDidBecomeActive = { [store] in
+                        store.handleAppDidBecomeActive()
                     }
                 }
         }

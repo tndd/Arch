@@ -194,6 +194,98 @@ public enum FaviconImageProcessor {
         )
     }
 
+    /// Extracts the dominant brand accent color from a favicon (used for Arc-style selected Favorite tile borders).
+    /// Returns `nil` for monochrome/achromatic icons (e.g., black/white logos like ChatGPT/GitHub) so callers
+    /// can cleanly fall back to a neutral light/dark accent border.
+    public static func dominantAccentColor(from image: NSImage, isDarkBackground: Bool) -> Color? {
+        let dim = 48
+        guard let rgba = renderToRGBA(image: image, width: dim, height: dim) else { return nil }
+
+        let binCount = 24
+        var binWeight = [Double](repeating: 0, count: binCount)
+        var binR = [Double](repeating: 0, count: binCount)
+        var binG = [Double](repeating: 0, count: binCount)
+        var binB = [Double](repeating: 0, count: binCount)
+        var totalOpaquePixels: Double = 0
+
+        for i in 0..<(dim * dim) {
+            let idx = i * 4
+            let a = Double(rgba[idx + 3]) / 255.0
+            if a < 0.35 { continue }
+            totalOpaquePixels += a
+
+            let r = Double(rgba[idx]) / 255.0
+            let g = Double(rgba[idx + 1]) / 255.0
+            let b = Double(rgba[idx + 2]) / 255.0
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let delta = maxC - minC
+            let sat = maxC > 0.001 ? (delta / maxC) : 0
+            let val = maxC
+
+            // Ignore neutral whites/grays/blacks
+            if sat < 0.22 || val < 0.14 || delta < 0.10 { continue }
+
+            var hue: Double = 0
+            if maxC == r {
+                hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0)
+            } else if maxC == g {
+                hue = ((b - r) / delta) + 2.0
+            } else {
+                hue = ((r - g) / delta) + 4.0
+            }
+            hue *= 60.0
+            if hue < 0 { hue += 360.0 }
+
+            let bin = min(binCount - 1, max(0, Int(hue / (360.0 / Double(binCount)))))
+            let w = a * (0.35 + sat * sat) * (0.35 + 0.65 * val)
+            binWeight[bin] += w
+            binR[bin] += r * w
+            binG[bin] += g * w
+            binB[bin] += b * w
+        }
+
+        guard totalOpaquePixels > 4 else { return nil }
+        var bestBin = -1
+        var bestWeight: Double = 0
+        for b in 0..<binCount {
+            if binWeight[b] > bestWeight {
+                bestWeight = binWeight[b]
+                bestBin = b
+            }
+        }
+
+        // Require meaningful chromatic presence so monochrome icons stay neutral
+        guard bestBin >= 0, bestWeight > max(2.0, totalOpaquePixels * 0.04) else {
+            return nil
+        }
+
+        let avgR = binR[bestBin] / bestWeight
+        let avgG = binG[bestBin] / bestWeight
+        let avgB = binB[bestBin] / bestWeight
+
+        let nsColor = NSColor(srgbRed: avgR, green: avgG, blue: avgB, alpha: 1.0)
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var br: CGFloat = 0
+        var alpha: CGFloat = 1
+        nsColor.getHue(&h, saturation: &s, brightness: &br, alpha: &alpha)
+
+        // Harmonize into Arc's luminous pastel-vivid border tone
+        let tunedSat: CGFloat
+        let tunedBri: CGFloat
+        if isDarkBackground {
+            tunedSat = min(0.76, max(0.54, s * 0.82))
+            tunedBri = min(1.0, max(0.88, br + 0.18))
+        } else {
+            tunedSat = min(0.82, max(0.52, s * 0.88))
+            tunedBri = min(0.76, max(0.50, br * 0.85))
+        }
+
+        let tuned = NSColor(hue: h, saturation: tunedSat, brightness: tunedBri, alpha: 1.0)
+        return Color(nsColor: tuned)
+    }
+
     /// Cleanly tints a transparent dark monochrome icon to crisp white on dark backgrounds
     /// (or dark ink on light backgrounds) using its original antialiased alpha channel.
     public static func adapt(_ image: NSImage, isDarkBackground: Bool) -> NSImage {
@@ -371,6 +463,7 @@ public final class FaviconCache {
     }
 
     private var images: [CacheKey: NSImage] = [:]
+    private var accentColors: [CacheKey: Color] = [:]
     /// Live `<link rel="icon">` URLs reported directly from loaded WKWebView pages (highest fidelity).
     private var liveIconURLsByHost: [String: URL] = [:]
     private var inFlight: [CacheKey: Task<NSImage?, Never>] = [:]
@@ -382,6 +475,19 @@ public final class FaviconCache {
         images[CacheKey(host: host.lowercased(), isDark: isDarkBackground)]
     }
 
+    public func accentColor(forHost host: String, isDarkBackground: Bool) -> Color? {
+        let key = CacheKey(host: host.lowercased(), isDark: isDarkBackground)
+        if let cached = accentColors[key] {
+            return cached
+        }
+        if let img = images[key],
+           let extracted = FaviconImageProcessor.dominantAccentColor(from: img, isDarkBackground: isDarkBackground) {
+            accentColors[key] = extracted
+            return extracted
+        }
+        return nil
+    }
+
     /// Called by ManagedWebTab whenever the live webpage exposes or dynamically updates its `<link rel="icon">` (e.g. GitHub's `favicon-dark.svg`).
     public func registerLiveIconURL(_ iconURL: URL, forHost rawHost: String) {
         let host = rawHost.lowercased()
@@ -391,6 +497,8 @@ public final class FaviconCache {
         // Invalidate previous cached image for this host so FaviconView refreshes with the live icon
         images.removeValue(forKey: CacheKey(host: host, isDark: true))
         images.removeValue(forKey: CacheKey(host: host, isDark: false))
+        accentColors.removeValue(forKey: CacheKey(host: host, isDark: true))
+        accentColors.removeValue(forKey: CacheKey(host: host, isDark: false))
         revision += 1
         NotificationCenter.default.post(name: .archFaviconDidUpdate, object: host)
     }
@@ -455,6 +563,10 @@ public final class FaviconCache {
         inFlight[key] = nil
         if let result {
             images[key] = result
+            if let extracted = FaviconImageProcessor.dominantAccentColor(from: result, isDarkBackground: isDarkBackground) {
+                accentColors[key] = extracted
+                NotificationCenter.default.post(name: .archFaviconDidUpdate, object: host)
+            }
         }
         return result
     }

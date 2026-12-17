@@ -777,6 +777,67 @@ public enum WebAuthnBridge {
                     captureFormCredentials(e.target);
                 }, true);
             }
+
+            // Detect visible login / password / passkey input fields so Arch can show the contextual
+            // Key icon in the URL bar ONLY on pages where credentials can actually be entered.
+            let lastLoginPresence = null;
+            function checkLoginFormPresence() {
+                try {
+                    const selectors = [
+                        'input[type="password"]',
+                        'input[autocomplete~="current-password"]',
+                        'input[autocomplete~="new-password"]',
+                        'input[autocomplete~="username"]',
+                        'input[autocomplete~="webauthn"]',
+                        'input[autocomplete="one-time-code"]'
+                    ].join(', ');
+                    const candidates = document.querySelectorAll(selectors);
+                    let found = false;
+                    for (const el of candidates) {
+                        if (el.disabled || el.readOnly) continue;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width >= 24 && rect.height >= 12) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found !== lastLoginPresence) {
+                        lastLoginPresence = found;
+                        window.webkit?.messageHandlers?.archAutofill?.postMessage({
+                            action: 'loginFormPresence',
+                            hasLoginForm: found
+                        });
+                    }
+                } catch (_) {}
+            }
+
+            let loginDetectTimer = null;
+            function scheduleLoginDetect() {
+                if (loginDetectTimer) return;
+                loginDetectTimer = setTimeout(() => {
+                    loginDetectTimer = null;
+                    checkLoginFormPresence();
+                }, 220);
+            }
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', checkLoginFormPresence, { once: true });
+            } else {
+                checkLoginFormPresence();
+            }
+            setTimeout(checkLoginFormPresence, 750);
+
+            const loginObserver = new MutationObserver(scheduleLoginDetect);
+            if (document.documentElement) {
+                loginObserver.observe(document.documentElement, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['type', 'style', 'class', 'hidden', 'autocomplete']
+                });
+            }
         })();
         """
     }

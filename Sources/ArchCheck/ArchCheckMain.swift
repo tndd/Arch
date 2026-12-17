@@ -581,6 +581,66 @@ struct ArchCheck {
         check("ManagedWebTab hides window.webkit & __arch* globals from .page world with native Safari UA", stealthOK)
         check("ManagedWebTab.reload() safely resumes a suspended WKWebView instead of crashing", suspendedReloadOK)
 
+        // 19. Favicon dominant accent color extraction (YouTube-style red vs monochrome nil) & login form presence detection
+        let (accentColorOK, loginDetectOK) = await Task { @MainActor () -> (Bool, Bool) in
+            // Build a 32x32 red tile (YouTube-like) and a 32x32 monochrome dark glyph
+            func makeTestImage(color: NSColor) -> NSImage {
+                let img = NSImage(size: NSSize(width: 32, height: 32))
+                img.lockFocus()
+                NSColor.clear.setFill()
+                NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+                color.setFill()
+                NSBezierPath(roundedRect: NSRect(x: 6, y: 8, width: 20, height: 16), xRadius: 4, yRadius: 4).fill()
+                img.unlockFocus()
+                return img
+            }
+            let redAccent = FaviconImageProcessor.dominantAccentColor(
+                from: makeTestImage(color: NSColor(srgbRed: 1.0, green: 0.05, blue: 0.05, alpha: 1.0)),
+                isDarkBackground: true
+            )
+            let monoAccent = FaviconImageProcessor.dominantAccentColor(
+                from: makeTestImage(color: NSColor(srgbRed: 0.12, green: 0.12, blue: 0.12, alpha: 1.0)),
+                isDarkBackground: true
+            )
+            let accentOK = (redAccent != nil) && (monoAccent == nil)
+
+            // Verify contextual login-input detection in WKContentWorld.defaultClient
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-login-detect-\(UUID().uuidString)", isDirectory: true)
+            let stateURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            let tab = BrowserTab(title: "Login Test", urlString: "")
+            store.spaces[store.activeSpaceIndex].tabs.append(tab)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            managed.webView.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+            managed.webView.loadHTMLString(
+                "<html><body><form><input type='email' autocomplete='username' style='width:200px;height:30px'><input type='password' style='width:200px;height:30px'></form></body></html>",
+                baseURL: URL(string: "https://example.com/login")
+            )
+            let deadline = Date().addingTimeInterval(2.5)
+            while !managed.runtime.hasLoginInput && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let detectedLogin = managed.runtime.hasLoginInput
+
+            // Navigate to a non-login page and verify hasLoginInput resets to false
+            managed.webView.loadHTMLString(
+                "<html><body><h1>Article</h1><p>Just reading news.</p></body></html>",
+                baseURL: URL(string: "https://example.com/article")
+            )
+            let deadline2 = Date().addingTimeInterval(1.5)
+            while managed.runtime.hasLoginInput && Date() < deadline2 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let clearedOnArticle = !managed.runtime.hasLoginInput
+
+            return (accentOK, detectedLogin && clearedOnArticle)
+        }.value
+        check("FaviconImageProcessor extracts dominant accent color for colorful icons and returns nil for monochrome", accentColorOK)
+        check("ManagedWebTab detects login/password inputs dynamically for contextual URL bar Key icon", loginDetectOK)
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)
