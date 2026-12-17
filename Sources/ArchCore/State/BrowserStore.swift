@@ -519,21 +519,154 @@ public final class BrowserStore {
     }
 
     public func moveTab(_ tabID: UUID, toFolderID folderID: UUID?) {
-        for sIdx in spaces.indices {
-            if let tIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) {
-                spaces[sIdx].tabs[tIdx].isPinned = true
-                spaces[sIdx].tabs[tIdx].isFavorite = false
-                spaces[sIdx].tabs[tIdx].folderID = folderID
-                if spaces[sIdx].tabs[tIdx].pinnedURLString == nil {
-                    spaces[sIdx].tabs[tIdx].pinnedURLString = spaces[sIdx].tabs[tIdx].urlString
-                }
-                if let folderID, let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == folderID }) {
-                    spaces[sIdx].folders[fIdx].isExpanded = true
-                }
-                scheduleSave()
-                return
-            }
+        moveTabToPinned(tabID, folderID: folderID, before: nil)
+    }
+
+    /// Moves a tab into Favorites, optionally placing it at the position of `targetTabID`.
+    public func moveTabToFavorites(_ tabID: UUID, before targetTabID: UUID? = nil) {
+        let sIdx = activeSpaceIndex
+        guard let srcIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let originalTargetIdx = targetTabID.flatMap { id in spaces[sIdx].tabs.firstIndex(where: { $0.id == id }) }
+        let movingForward = originalTargetIdx.map { srcIdx < $0 } ?? false
+
+        var tab = spaces[sIdx].tabs.remove(at: srcIdx)
+        tab.isFavorite = true
+        tab.isPinned = false
+        tab.folderID = nil
+        if tab.pinnedURLString == nil {
+            tab.pinnedURLString = tab.urlString
         }
+
+        if let targetTabID,
+           targetTabID != tabID,
+           let targetIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == targetTabID }) {
+            let insertIdx = movingForward ? targetIdx + 1 : targetIdx
+            spaces[sIdx].tabs.insert(tab, at: min(insertIdx, spaces[sIdx].tabs.count))
+        } else {
+            spaces[sIdx].tabs.append(tab)
+        }
+        scheduleSave()
+    }
+
+    /// Moves a tab into Pinned (or a specific folder), optionally placing it at `targetTabID`.
+    public func moveTabToPinned(_ tabID: UUID, folderID: UUID?, before targetTabID: UUID? = nil) {
+        let sIdx = activeSpaceIndex
+        guard let srcIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let originalTargetIdx = targetTabID.flatMap { id in spaces[sIdx].tabs.firstIndex(where: { $0.id == id }) }
+        let movingForward = originalTargetIdx.map { srcIdx < $0 } ?? false
+
+        var tab = spaces[sIdx].tabs.remove(at: srcIdx)
+        tab.isPinned = true
+        tab.isFavorite = false
+        tab.folderID = folderID
+        if tab.pinnedURLString == nil {
+            tab.pinnedURLString = tab.urlString
+        }
+        if let folderID, let fIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == folderID }) {
+            spaces[sIdx].folders[fIdx].isExpanded = true
+        }
+
+        if let targetTabID,
+           targetTabID != tabID,
+           let targetIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == targetTabID }) {
+            let insertIdx = movingForward ? targetIdx + 1 : targetIdx
+            spaces[sIdx].tabs.insert(tab, at: min(insertIdx, spaces[sIdx].tabs.count))
+        } else {
+            spaces[sIdx].tabs.append(tab)
+        }
+        scheduleSave()
+    }
+
+    /// Moves a tab into Today (unpinned), optionally placing it at `targetTabID`.
+    public func moveTabToToday(_ tabID: UUID, before targetTabID: UUID? = nil) {
+        let sIdx = activeSpaceIndex
+        guard let srcIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let originalTargetIdx = targetTabID.flatMap { id in spaces[sIdx].tabs.firstIndex(where: { $0.id == id }) }
+        let movingForward = originalTargetIdx.map { srcIdx < $0 } ?? false
+
+        var tab = spaces[sIdx].tabs.remove(at: srcIdx)
+        tab.isPinned = false
+        tab.isFavorite = false
+        tab.folderID = nil
+        tab.pinnedURLString = nil
+
+        if let targetTabID,
+           targetTabID != tabID,
+           let targetIdx = spaces[sIdx].tabs.firstIndex(where: { $0.id == targetTabID }) {
+            let insertIdx = movingForward ? targetIdx + 1 : targetIdx
+            spaces[sIdx].tabs.insert(tab, at: min(insertIdx, spaces[sIdx].tabs.count))
+        } else {
+            spaces[sIdx].tabs.append(tab)
+        }
+        scheduleSave()
+    }
+
+    /// Drops `sourceTabID` onto `targetTabID`, matching the target's section (Favorite / Pinned / Folder / Today)
+    /// and reordering seamlessly just like Arc.
+    public func reorderOrMoveTab(_ sourceTabID: UUID, onto targetTabID: UUID) {
+        guard sourceTabID != targetTabID else { return }
+        let sIdx = activeSpaceIndex
+        guard let target = spaces[sIdx].tabs.first(where: { $0.id == targetTabID }) else { return }
+
+        if target.isFavorite {
+            moveTabToFavorites(sourceTabID, before: targetTabID)
+        } else if target.isPinned {
+            moveTabToPinned(sourceTabID, folderID: target.folderID, before: targetTabID)
+        } else {
+            moveTabToToday(sourceTabID, before: targetTabID)
+        }
+    }
+
+    /// Reorders `sourceFolderID` relative to `targetFolderID` (adopting the target's parent folder).
+    public func reorderFolder(_ sourceFolderID: UUID, onto targetFolderID: UUID) {
+        guard sourceFolderID != targetFolderID else { return }
+        let sIdx = activeSpaceIndex
+        guard let originalTargetIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == targetFolderID }) else { return }
+        let targetParentID = spaces[sIdx].folders[originalTargetIdx].parentFolderID
+        if isFolder(targetFolderID, descendantOf: sourceFolderID, in: spaces[sIdx].folders) {
+            return
+        }
+        guard let srcIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == sourceFolderID }) else { return }
+        let movingForward = srcIdx < originalTargetIdx
+
+        var folder = spaces[sIdx].folders.remove(at: srcIdx)
+        folder.parentFolderID = targetParentID
+
+        guard let targetIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == targetFolderID }) else {
+            spaces[sIdx].folders.append(folder)
+            scheduleSave()
+            return
+        }
+        let insertIdx = movingForward ? targetIdx + 1 : targetIdx
+        spaces[sIdx].folders.insert(folder, at: min(insertIdx, spaces[sIdx].folders.count))
+        scheduleSave()
+    }
+
+    /// Moves a folder inside `parentFolderID` (or top level if nil), preventing cycles.
+    public func moveFolder(_ sourceFolderID: UUID, intoParent parentFolderID: UUID?) {
+        guard sourceFolderID != parentFolderID else { return }
+        let sIdx = activeSpaceIndex
+        if let parentFolderID,
+           isFolder(parentFolderID, descendantOf: sourceFolderID, in: spaces[sIdx].folders) {
+            return
+        }
+        guard let srcIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == sourceFolderID }) else { return }
+        spaces[sIdx].folders[srcIdx].parentFolderID = parentFolderID
+        if let parentFolderID, let pIdx = spaces[sIdx].folders.firstIndex(where: { $0.id == parentFolderID }) {
+            spaces[sIdx].folders[pIdx].isExpanded = true
+        }
+        scheduleSave()
+    }
+
+    private func isFolder(_ candidateID: UUID, descendantOf ancestorID: UUID, in folders: [TabFolder]) -> Bool {
+        var cursor: UUID? = candidateID
+        var visited = Set<UUID>()
+        while let current = cursor {
+            if current == ancestorID { return true }
+            if !visited.insert(current).inserted { break }
+            cursor = folders.first(where: { $0.id == current })?.parentFolderID
+        }
+        return false
     }
 
     public func clearTodayTabs() {

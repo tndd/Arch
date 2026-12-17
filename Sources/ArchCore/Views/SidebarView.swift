@@ -1,11 +1,39 @@
 import SwiftUI
 
+private enum SidebarDragItem {
+    case tab(UUID)
+    case folder(UUID)
+
+    static func encodeTab(_ id: UUID) -> String {
+        "tab:\(id.uuidString)"
+    }
+
+    static func encodeFolder(_ id: UUID) -> String {
+        "folder:\(id.uuidString)"
+    }
+
+    static func decode(_ raw: String) -> SidebarDragItem? {
+        if raw.hasPrefix("tab:"), let id = UUID(uuidString: String(raw.dropFirst(4))) {
+            return .tab(id)
+        }
+        if raw.hasPrefix("folder:"), let id = UUID(uuidString: String(raw.dropFirst(7))) {
+            return .folder(id)
+        }
+        if let id = UUID(uuidString: raw) {
+            return .tab(id)
+        }
+        return nil
+    }
+}
+
 public struct SidebarView: View {
     @Bindable public var store: BrowserStore
     @State private var hoveredTabID: UUID?
     @State private var hoveredFolderID: UUID?
+    @State private var dropTargetedTabID: UUID?
     @State private var isSpaceHeaderHovered: Bool = false
     @State private var isSiteControlPresented: Bool = false
+    @State private var isFavoritesDropTargeted: Bool = false
     @State private var isPinnedDropTargeted: Bool = false
     @State private var isTodayDropTargeted: Bool = false
 
@@ -22,8 +50,13 @@ public struct SidebarView: View {
     }
 
     private var uiScale: CGFloat {
-        // Calibrated so 1.0 (100%) equals the previous 120% comfortable size
+        // Calibrated so 1.0 (100%) equals the previous 120% comfortable spacing
         CGFloat(appearance.uiScale) * 1.2
+    }
+
+    /// Sidebar tab & folder icon size matched cleanly to the sidebar text height.
+    private var rowIconSize: CGFloat {
+        max(13.0, (fontSize * 1.05).rounded())
     }
 
     private var isDarkTheme: Bool {
@@ -95,7 +128,6 @@ public struct SidebarView: View {
 
     private var compactHeaderBar: some View {
         HStack(spacing: 3) {
-            // Reserve horizontal space for macOS traffic lights on the same line
             Color.clear
                 .frame(width: 68, height: 22)
 
@@ -154,7 +186,7 @@ public struct SidebarView: View {
         .help(help)
     }
 
-    // MARK: - URL Pill with Integrated Arc Site Control Center (AdBlock + DarkMode housed on the right)
+    // MARK: - URL Pill with Integrated Arc Site Control Center
 
     private var urlBarButton: some View {
         let isAdBlockActive = store.adBlockSettings.isActive(forHost: store.activeHost)
@@ -186,7 +218,6 @@ public struct SidebarView: View {
                 .help("Copy URL (⌘⇧C)")
             }
 
-            // Arc-style Site Control Center button housing Ad Blocker & Forced Dark Mode
             Button {
                 isSiteControlPresented.toggle()
             } label: {
@@ -225,43 +256,91 @@ public struct SidebarView: View {
         .background(surfaceFill, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Configurable Arc-style Icon Favorites Grid (2 / 3 / 4 columns)
+    // MARK: - Configurable Arc-style Icon Favorites Grid (Draggable & Reorderable)
 
     private var favoritesGrid: some View {
         let colCount = max(2, min(4, appearance.favoriteColumns))
         let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
         let rawScale = CGFloat(appearance.uiScale)
         let tileHeight = (colCount >= 4 ? 36.0 : (colCount == 3 ? 40.0 : 44.0)) * rawScale
-        // Match Arc's restrained favorite glyph size (~same to +1pt vs normal sidebar tab icons)
         let iconSize = (colCount >= 4 ? 15.0 : 17.0) * rawScale
 
         return LazyVGrid(columns: columns, spacing: 7) {
             ForEach(store.activeSpace.favoriteTabs) { tab in
                 let isSelected = store.activeTab?.id == tab.id
-                Button {
+                let isDropTarget = dropTargetedTabID == tab.id
+
+                FaviconView(
+                    host: URLResolver.host(for: tab.url),
+                    fallbackText: tab.displayTitle,
+                    size: iconSize,
+                    isDarkBackground: isDarkTheme
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: tileHeight)
+                .background(isSelected ? activeSurfaceFill : surfaceFill, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(
+                            isDropTarget
+                                ? Color.accentColor
+                                : (isSelected ? primaryText.opacity(0.28) : .clear),
+                            lineWidth: isDropTarget ? 2 : 1
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .onTapGesture {
                     store.selectTab(tab.id)
-                } label: {
+                }
+                .help(tab.displayTitle)
+                .draggable(SidebarDragItem.encodeTab(tab.id)) {
                     FaviconView(
                         host: URLResolver.host(for: tab.url),
                         fallbackText: tab.displayTitle,
                         size: iconSize,
                         isDarkBackground: isDarkTheme
                     )
-                    .frame(maxWidth: .infinity)
-                    .frame(height: tileHeight)
-                    .background(isSelected ? activeSurfaceFill : surfaceFill, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(isSelected ? primaryText.opacity(0.28) : .clear, lineWidth: 1)
-                    )
+                    .frame(width: 56, height: tileHeight)
+                    .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 10))
                 }
-                .buttonStyle(.plain)
-                .help(tab.displayTitle)
-                .draggable(tab.id.uuidString)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let raw = items.first,
+                          case .tab(let sourceID) = SidebarDragItem.decode(raw),
+                          sourceID != tab.id else {
+                        return false
+                    }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.reorderOrMoveTab(sourceID, onto: tab.id)
+                    }
+                    return true
+                } isTargeted: { targeted in
+                    if targeted {
+                        dropTargetedTabID = tab.id
+                    } else if dropTargetedTabID == tab.id {
+                        dropTargetedTabID = nil
+                    }
+                }
                 .contextMenu {
                     tabContextMenu(tab)
                 }
             }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isFavoritesDropTargeted ? Color.accentColor.opacity(0.7) : .clear, lineWidth: 1.5)
+        )
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first,
+                  case .tab(let sourceID) = SidebarDragItem.decode(raw) else {
+                return false
+            }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                store.moveTabToFavorites(sourceID, before: nil)
+            }
+            return true
+        } isTargeted: { targeted in
+            isFavoritesDropTargeted = targeted
         }
     }
 
@@ -337,6 +416,7 @@ public struct SidebarView: View {
                     folder: folder,
                     depth: 0,
                     fontSize: fontSize,
+                    iconSize: rowIconSize,
                     uiScale: uiScale,
                     hoveredTabID: $hoveredTabID,
                     hoveredFolderID: $hoveredFolderID,
@@ -357,8 +437,15 @@ public struct SidebarView: View {
                 .stroke(isPinnedDropTargeted ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 1.5)
         )
         .dropDestination(for: String.self) { items, _ in
-            guard let idString = items.first, let tabID = UUID(uuidString: idString) else { return false }
-            store.moveTab(tabID, toFolderID: nil)
+            guard let raw = items.first, let item = SidebarDragItem.decode(raw) else { return false }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                switch item {
+                case .tab(let tabID):
+                    store.moveTabToPinned(tabID, folderID: nil, before: nil)
+                case .folder(let folderID):
+                    store.moveFolder(folderID, intoParent: nil)
+                }
+            }
             return true
         } isTargeted: { targeted in
             isPinnedDropTargeted = targeted
@@ -393,7 +480,8 @@ public struct SidebarView: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "plus")
-                    .font(.system(size: 12 * uiScale, weight: .semibold))
+                    .font(.system(size: max(11, fontSize * 0.85), weight: .semibold))
+                    .frame(width: rowIconSize, height: rowIconSize)
                 Text("New Tab")
                     .font(.system(size: fontSize, weight: .regular))
                 Spacer()
@@ -418,9 +506,12 @@ public struct SidebarView: View {
                 .stroke(isTodayDropTargeted ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 1.5)
         )
         .dropDestination(for: String.self) { items, _ in
-            guard let idString = items.first, let tabID = UUID(uuidString: idString) else { return false }
-            if let tab = store.activeSpace.tabs.first(where: { $0.id == tabID }), tab.isPinned {
-                store.togglePin(tabID: tabID)
+            guard let raw = items.first,
+                  case .tab(let tabID) = SidebarDragItem.decode(raw) else {
+                return false
+            }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                store.moveTabToToday(tabID, before: nil)
             }
             return true
         } isTargeted: { targeted in
@@ -455,25 +546,25 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Tab Row
+    // MARK: - Tab Row (Icon matched to font height + Arc-style drag reorder)
 
     private func tabRow(_ tab: BrowserTab, indentLevel: Int) -> some View {
         let isSelected = store.activeTab?.id == tab.id
         let isHovered = hoveredTabID == tab.id
+        let isDropTarget = dropTargetedTabID == tab.id
         let runtime = store.runtimeState(for: tab.id)
         let isLoaded = store.isTabLoaded(tab.id)
-        let iconDim = 16.0 * uiScale
 
         return HStack(spacing: 8) {
             if runtime?.isLoading == true {
                 ProgressView()
                     .controlSize(.mini)
-                    .frame(width: iconDim, height: iconDim)
+                    .frame(width: rowIconSize, height: rowIconSize)
             } else {
                 FaviconView(
                     host: URLResolver.host(for: runtime?.url ?? tab.url),
                     fallbackText: tab.displayTitle,
-                    size: iconDim,
+                    size: rowIconSize,
                     isDarkBackground: isDarkTheme
                 )
                 .opacity((tab.isPinned && !isLoaded && !isSelected) ? 0.72 : 1.0)
@@ -497,7 +588,7 @@ public struct SidebarView: View {
                         store.resetTabToPinnedURL(tabID: tab.id)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 10 * uiScale, weight: .semibold))
+                            .font(.system(size: max(9.5, fontSize * 0.72), weight: .semibold))
                             .foregroundStyle(secondaryText)
                             .frame(width: 18, height: 18)
                     }
@@ -513,7 +604,7 @@ public struct SidebarView: View {
                     }
                 } label: {
                     Image(systemName: (tab.isPinned && isLoaded) ? "minus" : "xmark")
-                        .font(.system(size: 10 * uiScale, weight: .bold))
+                        .font(.system(size: max(9.5, fontSize * 0.72), weight: .bold))
                         .foregroundStyle(secondaryText)
                         .frame(width: 18, height: 18)
                         .background(primaryText.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
@@ -524,11 +615,25 @@ public struct SidebarView: View {
         }
         .padding(.leading, CGFloat(8 + indentLevel * 14))
         .padding(.trailing, 7)
-        .padding(.vertical, 6.5 * uiScale)
+        .padding(.vertical, 6 * uiScale)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected ? activeSurfaceFill : (isHovered ? surfaceFill.opacity(0.7) : .clear))
         )
+        .overlay(alignment: .top) {
+            if isDropTarget {
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 5, height: 5)
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(height: 2)
+                }
+                .padding(.horizontal, 6)
+                .offset(y: -1)
+            }
+        }
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .onTapGesture {
             store.selectTab(tab.id)
@@ -536,7 +641,39 @@ public struct SidebarView: View {
         .onHover { hovering in
             hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
         }
-        .draggable(tab.id.uuidString)
+        .draggable(SidebarDragItem.encodeTab(tab.id)) {
+            HStack(spacing: 6) {
+                FaviconView(
+                    host: URLResolver.host(for: runtime?.url ?? tab.url),
+                    fallbackText: tab.displayTitle,
+                    size: rowIconSize,
+                    isDarkBackground: true
+                )
+                Text(tab.displayTitle)
+                    .font(.system(size: fontSize, weight: .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first,
+                  case .tab(let sourceID) = SidebarDragItem.decode(raw),
+                  sourceID != tab.id else {
+                return false
+            }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                store.reorderOrMoveTab(sourceID, onto: tab.id)
+            }
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetedTabID = tab.id
+            } else if dropTargetedTabID == tab.id {
+                dropTargetedTabID = nil
+            }
+        }
         .contextMenu {
             tabContextMenu(tab)
         }
@@ -613,7 +750,6 @@ public struct SidebarView: View {
 
     private var bottomArcBar: some View {
         ZStack {
-            // Centered Space Switcher
             HStack(spacing: 5) {
                 ForEach(store.spaces) { space in
                     let isSelected = space.id == store.activeSpaceID
@@ -654,7 +790,6 @@ public struct SidebarView: View {
             }
             .padding(.horizontal, 28)
 
-            // Left (History Drawer) & Right (New Space +)
             HStack {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -700,6 +835,7 @@ private struct FolderTreeView: View {
     let folder: TabFolder
     let depth: Int
     let fontSize: CGFloat
+    let iconSize: CGFloat
     let uiScale: CGFloat
     @Binding var hoveredTabID: UUID?
     @Binding var hoveredFolderID: UUID?
@@ -719,9 +855,9 @@ private struct FolderTreeView: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Image(systemName: folder.isExpanded ? "folder.fill" : "folder")
-                    .font(.system(size: 13 * uiScale))
+                    .font(.system(size: max(12.5, (fontSize * 0.96).rounded())))
                     .foregroundStyle(secondaryText)
-                    .frame(width: 16 * uiScale, height: 16 * uiScale)
+                    .frame(width: iconSize, height: iconSize)
 
                 Text(folder.name)
                     .font(.system(size: fontSize, weight: .regular))
@@ -735,7 +871,7 @@ private struct FolderTreeView: View {
                         store.presentCommandBar(mode: .newTabInFolder(folder.id))
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 10.5 * uiScale, weight: .semibold))
+                            .font(.system(size: max(10, fontSize * 0.75), weight: .semibold))
                             .foregroundStyle(secondaryText)
                             .frame(width: 17, height: 17)
                     }
@@ -745,7 +881,7 @@ private struct FolderTreeView: View {
             }
             .padding(.leading, CGFloat(8 + depth * 14))
             .padding(.trailing, 7)
-            .padding(.vertical, 6.5 * uiScale)
+            .padding(.vertical, 6 * uiScale)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(isDropTargeted ? Color.accentColor.opacity(0.28) : (isHovered ? surfaceFill.opacity(0.7) : .clear))
@@ -763,9 +899,29 @@ private struct FolderTreeView: View {
             .onHover { hovering in
                 hoveredFolderID = hovering ? folder.id : (hoveredFolderID == folder.id ? nil : hoveredFolderID)
             }
+            .draggable(SidebarDragItem.encodeFolder(folder.id)) {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: max(12.5, fontSize * 0.96)))
+                    Text(folder.name)
+                        .font(.system(size: fontSize, weight: .medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 8))
+            }
             .dropDestination(for: String.self) { items, _ in
-                guard let idString = items.first, let tabID = UUID(uuidString: idString) else { return false }
-                store.moveTab(tabID, toFolderID: folder.id)
+                guard let raw = items.first, let item = SidebarDragItem.decode(raw) else { return false }
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    switch item {
+                    case .tab(let tabID):
+                        store.moveTabToPinned(tabID, folderID: folder.id, before: nil)
+                    case .folder(let sourceFolderID):
+                        if sourceFolderID != folder.id {
+                            store.reorderFolder(sourceFolderID, onto: folder.id)
+                        }
+                    }
+                }
                 return true
             } isTargeted: { targeted in
                 isDropTargeted = targeted
@@ -779,6 +935,11 @@ private struct FolderTreeView: View {
                 }
                 Button("Rename Folder…") {
                     store.presentRenameFolderSheet(folderID: folder.id)
+                }
+                if folder.parentFolderID != nil {
+                    Button("Move Folder to Top Level") {
+                        store.moveFolder(folder.id, intoParent: nil)
+                    }
                 }
                 Divider()
                 Button("Delete Folder", role: .destructive) {
@@ -806,6 +967,7 @@ private struct FolderTreeView: View {
                             folder: sub,
                             depth: depth + 1,
                             fontSize: fontSize,
+                            iconSize: iconSize,
                             uiScale: uiScale,
                             hoveredTabID: $hoveredTabID,
                             hoveredFolderID: $hoveredFolderID,

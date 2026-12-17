@@ -135,6 +135,24 @@ struct ArchCheck {
             store.zoomInActiveTab()
             let zoomedIn = abs(store.activePageZoom - 1.1) < 0.001
 
+            // Drag-and-drop reordering across Favorites, Folders, and Today
+            let fav1 = store.openTab(url: URL(string: "https://a.example")!, isFavorite: true)
+            let fav2 = store.openTab(url: URL(string: "https://b.example")!, isFavorite: true)
+            store.reorderOrMoveTab(fav1.id, onto: fav2.id)
+            let favOrder = store.activeSpace.favoriteTabs.map(\.id)
+            let favReordered = favOrder == [fav2.id, fav1.id]
+
+            let folderA = store.createFolder(name: "FolderA")
+            let folderB = store.createFolder(name: "FolderB")
+            store.reorderFolder(folderA.id, onto: folderB.id)
+            let rootFolderNames = store.activeSpace.childFolders(of: nil).map(\.name)
+            let folderReordered = (rootFolderNames.firstIndex(of: "FolderB") ?? 99) < (rootFolderNames.firstIndex(of: "FolderA") ?? 0)
+
+            // Promote Today tab into Favorite via drop onto fav2
+            let todayTab = store.openTab(url: URL(string: "https://c.example")!)
+            store.reorderOrMoveTab(todayTab.id, onto: fav2.id)
+            let promotedToFavorite = store.activeSpace.favoriteTabs.contains(where: { $0.id == todayTab.id })
+
             store.saveImmediately()
 
             let reloaded = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
@@ -145,6 +163,9 @@ struct ArchCheck {
                 && liftedToParent
                 && historyRecorded
                 && zoomedIn
+                && favReordered
+                && folderReordered
+                && promotedToFavorite
                 && reloaded.spaces.count == initialCount + 1
                 && reloaded.activeSpaceID == newSpace.id
                 && reloaded.activeSpace.folders.contains(where: { $0.name == "AI" })
@@ -155,7 +176,7 @@ struct ArchCheck {
                 && reloaded.appearanceSettings.favoriteColumns == 3
                 && abs(reloaded.effectivePageZoom(forHost: "example.org") - 1.1) < 0.001
         }
-        check("BrowserStore Cmd+D Pin, Folders, History, Zoom, Appearance, and Persistence", storeOK)
+        check("BrowserStore Cmd+D Pin, Folders, Drag Reorder, History, Zoom, Appearance, and Persistence", storeOK)
 
         // 7. Favicon HTML <link rel="icon"> discovery & alpha-preserving monochrome tinting
         let sampleHTML = """
