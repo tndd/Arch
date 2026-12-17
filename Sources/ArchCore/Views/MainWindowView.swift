@@ -24,6 +24,11 @@ public struct MainWindowView: View {
                 endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
+            .overlay(alignment: .top) {
+                WindowDragRegionView()
+                    .frame(height: max(10, CGFloat(store.appearanceSettings.bezelThickness)))
+                    .ignoresSafeArea(.container, edges: .top)
+            }
 
             HStack(spacing: 0) {
                 if store.isSidebarVisible {

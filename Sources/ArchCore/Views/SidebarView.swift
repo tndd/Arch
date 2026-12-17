@@ -166,6 +166,7 @@ public struct SidebarView: View {
             }
         }
         .frame(height: 24)
+        .background(WindowDragRegionView())
     }
 
     private func headerIconButton(
@@ -827,6 +828,7 @@ public struct SidebarView: View {
         }
         .frame(height: 24)
         .padding(.horizontal, 2)
+        .background(WindowDragRegionView())
     }
 }
 

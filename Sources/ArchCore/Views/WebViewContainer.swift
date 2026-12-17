@@ -64,9 +64,33 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = true
+        // Must be false so SwiftUI `.draggable` items in the sidebar (Favorites, tabs, folders)
+        // start drag-and-drop cleanly instead of moving the entire window.
+        window.isMovableByWindowBackground = false
         window.toolbar = nil
         window.titlebarSeparatorStyle = .none
+    }
+}
+
+/// Dedicated native AppKit drag strip for moving the frameless window from safe chrome areas
+/// (such as the sidebar top header bar or outer window bezel) without interfering with item drag-and-drop.
+public struct WindowDragRegionView: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> WindowDragNSView {
+        WindowDragNSView()
+    }
+
+    public func updateNSView(_ nsView: WindowDragNSView, context: Context) {}
+}
+
+public final class WindowDragNSView: NSView {
+    public override var mouseDownCanMoveWindow: Bool {
+        true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
     }
 }
 
