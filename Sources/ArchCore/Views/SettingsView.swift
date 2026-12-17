@@ -24,6 +24,11 @@ public struct SettingsView: View {
                     Label("Power", systemImage: "leaf.fill")
                 }
 
+            ExperimentalSettingsTabView(store: store)
+                .tabItem {
+                    Label("Experimental", systemImage: "cpu")
+                }
+
             ScrollView {
                 AdBlockPopoverView(store: store)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -42,7 +47,7 @@ public struct SettingsView: View {
                 Label("Dark Mode", systemImage: "moon.fill")
             }
         }
-        .frame(width: 480, height: 430)
+        .frame(width: 540, height: 480)
     }
 
     private var appearanceTab: some View {
@@ -285,5 +290,198 @@ public struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(.vertical, 4)
+    }
+}
+
+private struct ExperimentalSettingsTabView: View {
+    @Bindable var store: BrowserStore
+    @State private var probeEntries: [SPIProbeEntry] = []
+    @State private var activeDiag: WebKitTabDiagnostics?
+    @State private var isProbeExpanded: Bool = false
+
+    private var spiEffective: Bool {
+        store.experimentalSettings.masterSPIEnabled && !store.isSPISafeModeActive
+    }
+
+    var body: some View {
+        Form {
+            Section("Safety & Crash-Loop Watchdog") {
+                if store.isSPISafeModeActive {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                            .font(.system(size: 16))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Safe Mode Active — Private SPIs Bypassed")
+                                .font(.headline)
+                            if let reason = store.spiSafeModeReason {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("Clear Safe Mode & Re-enable SPIs") {
+                                store.resetSPISafeMode()
+                                refreshDiagnostics()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                        }
+                    }
+                } else {
+                    HStack {
+                        Label("Watchdog Healthy (Hold Option at launch or pass --safe-mode for Safe Mode)", systemImage: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle("Enable Isolated WebKit Private SPIs", isOn: Binding(
+                    get: { store.experimentalSettings.masterSPIEnabled },
+                    set: { val in
+                        store.updateExperimentalSettings { $0.masterSPIEnabled = val }
+                        refreshDiagnostics()
+                    }
+                ))
+                .disabled(store.isSPISafeModeActive)
+            }
+
+            Section("Deep Power & Rendering SPIs") {
+                Picker("Inactive Tab Scheduling Policy", selection: Binding(
+                    get: { store.experimentalSettings.inactiveSchedulingPolicy },
+                    set: { val in store.updateExperimentalSettings { $0.inactiveSchedulingPolicy = val } }
+                )) {
+                    ForEach(InactiveSchedulingPolicyOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+
+                Toggle("Escalating Hidden DOM Timer Throttling", isOn: Binding(
+                    get: { store.experimentalSettings.enableEscalatingTimerThrottling },
+                    set: { val in store.updateExperimentalSettings { $0.enableEscalatingTimerThrottling = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("RunningBoard NearSuspended Assertions", isOn: Binding(
+                    get: { store.experimentalSettings.enableNearSuspendedAssertions },
+                    set: { val in store.updateExperimentalSettings { $0.enableNearSuspendedAssertions = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Force Low-Power GPU for WebGL", isOn: Binding(
+                    get: { store.experimentalSettings.enableLowPowerWebGL },
+                    set: { val in store.updateExperimentalSettings { $0.enableLowPowerWebGL = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Block Invisible / Background Autoplay", isOn: Binding(
+                    get: { store.experimentalSettings.enableInvisibleAutoplayBlock },
+                    set: { val in store.updateExperimentalSettings { $0.enableInvisibleAutoplayBlock = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Disable Aggressive Offscreen Tile Retention", isOn: Binding(
+                    get: { store.experimentalSettings.disableAggressiveTileRetention },
+                    set: { val in store.updateExperimentalSettings { $0.disableAggressiveTileRetention = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Freeze CSS/Web Animations in Background Tabs", isOn: Binding(
+                    get: { store.experimentalSettings.enableBackgroundAnimationFreeze },
+                    set: { val in store.updateExperimentalSettings { $0.enableBackgroundAnimationFreeze = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Deep Page Suspend on Tab Switch (_suspendPage:)", isOn: Binding(
+                    get: { store.experimentalSettings.enableDeepPageSuspend },
+                    set: { val in store.updateExperimentalSettings { $0.enableDeepPageSuspend = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Cap Page Updates Near 60fps (OFF = 120Hz ProMotion)", isOn: Binding(
+                    get: { store.experimentalSettings.prefer60FPS },
+                    set: { val in store.updateExperimentalSettings { $0.prefer60FPS = val } }
+                ))
+                .disabled(!spiEffective)
+            }
+
+            Section("Live WebKit Debug HUDs") {
+                Toggle("Resource Usage Overlay (CPU / RAM / FPS)", isOn: Binding(
+                    get: { store.experimentalSettings.showResourceUsageOverlay },
+                    set: { val in store.updateExperimentalSettings { $0.showResourceUsageOverlay = val } }
+                ))
+                .disabled(!spiEffective)
+
+                Toggle("Compositing Borders & Repaint Counters", isOn: Binding(
+                    get: { store.experimentalSettings.showCompositingBorders },
+                    set: { val in store.updateExperimentalSettings { $0.showCompositingBorders = val } }
+                ))
+                .disabled(!spiEffective)
+
+                HStack {
+                    Button("Freeze Background Pages Now") {
+                        Task {
+                            _ = await store.suspendAllBackgroundTabsSPI()
+                            refreshDiagnostics()
+                        }
+                    }
+                    .disabled(!spiEffective || store.backgroundLoadedTabCount == 0)
+
+                    Spacer()
+
+                    Button("Refresh Diagnostics") {
+                        refreshDiagnostics()
+                    }
+                }
+            }
+
+            Section("Active Tab Process Telemetry") {
+                if let diag = activeDiag {
+                    LabeledContent("WebContent PID", value: diag.webProcessPID > 0 ? "\(diag.webProcessPID)" : "N/A")
+                    LabeledContent("GPU Process PID", value: diag.gpuProcessPID > 0 ? "\(diag.gpuProcessPID)" : "N/A")
+                    LabeledContent("Process State", value: diag.processStateLabel)
+                    LabeledContent("Suspended / Audio / SleepDisabler", value: "\(diag.isSuspended ? "Yes" : "No") / \(diag.isPlayingAudio ? "Playing" : "Silent") / \(diag.hasSleepDisabler ? "Active" : "None")")
+                    LabeledContent("Layer Tree Commits", value: "\(diag.layerUpdateCount)")
+                } else {
+                    Text("No active loaded WebView.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                let availableCount = probeEntries.filter(\.isAvailable).count
+                DisclosureGroup("Runtime SPI Probe (\(availableCount)/\(probeEntries.count) available)", isExpanded: $isProbeExpanded) {
+                    ForEach(probeEntries) { entry in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: entry.isAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(entry.isAvailable ? .green : .red)
+                                .font(.system(size: 11))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(entry.targetClass).\(entry.symbol)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(entry.note) — [\(entry.typeEncoding)]")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.vertical, 4)
+        .onAppear {
+            refreshDiagnostics()
+        }
+    }
+
+    private func refreshDiagnostics() {
+        probeEntries = WebKitSPI.probeAllCapabilities()
+        activeDiag = store.activeTabDiagnostics()
     }
 }

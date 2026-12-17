@@ -359,6 +359,66 @@ struct ArchCheck {
         }
         check("Phase A rendering pipeline: opaque WebView + CALayer continuous corners + Equatable container + cached folder icon", pipelineOK)
 
+        // 13. Phase B isolated WebKitSPI runtime probe, Crash-Loop Safe Mode watchdog, and ExperimentalEngineSettings persistence
+        let (coreSPIsPresent, safeModeOK, spiSettingsOK) = await MainActor.run { () -> (Bool, Bool, Bool) in
+            let probe = WebKitSPI.probeAllCapabilities()
+            let availableSymbols = Set(probe.filter(\.isAvailable).map(\.symbol))
+            let coreSPIsPresent = availableSymbols.contains("_setHiddenPageDOMTimerThrottlingAutoIncreases:")
+                && availableSymbols.contains("_suspendPage:")
+                && availableSymbols.contains("_resumePage:")
+                && availableSymbols.contains("_pauseAllAnimationsWithCompletionHandler:")
+                && availableSymbols.contains("ShouldTakeNearSuspendedAssertions")
+                && availableSymbols.contains("ForceWebGLUsesLowPower")
+                && availableSymbols.contains("_setResourceUsageOverlayVisible:")
+                && availableSymbols.contains("_setCompositingBordersVisible:")
+
+            // Verify Crash-Loop Safe Mode watchdog triggers after 2 consecutive incomplete launches and clears on reset
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-phase-b-\(UUID().uuidString)", isDirectory: true)
+            let sentinelURL = tempDir.appendingPathComponent("spi_boot_sentinel.json")
+            let stateURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let guardObj = SPISafeModeGuard.shared
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot1Normal = !guardObj.isSafeModeActive
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot2Normal = !guardObj.isSafeModeActive
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot3SafeMode = guardObj.isSafeModeActive
+            guardObj.resetSafeMode()
+            let clearedOK = !guardObj.isSafeModeActive
+
+            // Verify ExperimentalEngineSettings persistence & live application to WKWebView
+            let store = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            store.updateExperimentalSettings {
+                $0.inactiveSchedulingPolicy = .throttle
+                $0.enableDeepPageSuspend = true
+                $0.prefer60FPS = false
+                $0.showResourceUsageOverlay = true
+            }
+            let tab = store.openTab(url: URL(string: "https://example.com")!)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            let diag = managed.spiDiagnostics()
+            let prefApplied = managed.webView.configuration.preferences.inactiveSchedulingPolicy == .throttle
+
+            store.saveImmediately()
+            let reloaded = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            let persistedOK = reloaded.experimentalSettings.inactiveSchedulingPolicy == .throttle
+                && reloaded.experimentalSettings.enableDeepPageSuspend == true
+                && reloaded.experimentalSettings.prefer60FPS == false
+                && reloaded.experimentalSettings.showResourceUsageOverlay == true
+
+            return (
+                coreSPIsPresent,
+                boot1Normal && boot2Normal && boot3SafeMode && clearedOK,
+                prefApplied && persistedOK && diag.webProcessPID >= 0
+            )
+        }
+        check("Phase B WebKitSPI runtime probe detects all core macOS 15 SPIs & _WKFeatures", coreSPIsPresent)
+        check("Phase B Crash-Loop Safe Mode watchdog engages after 2 incomplete boots and resets cleanly", safeModeOK)
+        check("Phase B ExperimentalEngineSettings applies to WKWebView and persists cleanly", spiSettingsOK)
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

@@ -24,6 +24,7 @@ final class ArchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        WebKitSPI.markLaunchStable()
         onWillTerminate?()
     }
 }

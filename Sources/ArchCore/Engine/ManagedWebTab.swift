@@ -52,7 +52,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
         darkModeSettings: DarkModeSettings,
-        useOverlayScrollbars: Bool = true
+        useOverlayScrollbars: Bool = true,
+        experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings()
     ) {
         self.tabID = tab.id
         self.spaceID = space.id
@@ -66,6 +67,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        WebKitSPI.applyConfiguration(config, settings: experimentalSettings)
 
         let controller = WKUserContentController()
         if let contentRuleList {
@@ -268,6 +270,20 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 continuation.resume(returning: state == .playing)
             }
         }
+    }
+
+    /// Delegates experimental WebKit SPI preference updates to the isolated `WebKitSPI` module.
+    public func applyExperimentalSettings(_ settings: ExperimentalEngineSettings) {
+        WebKitSPI.applyLivePreferences(to: webView, settings: settings)
+    }
+
+    /// Delegates background animation freeze & optional deep page suspend to `WebKitSPI`.
+    public func setBackgroundPowerState(_ isBackground: Bool, settings: ExperimentalEngineSettings) {
+        WebKitSPI.setBackgroundState(isBackground: isBackground, for: webView, settings: settings)
+    }
+
+    public func spiDiagnostics() -> WebKitTabDiagnostics {
+        WebKitSPI.inspectTab(webView)
     }
 
     private func setupObservations() {
