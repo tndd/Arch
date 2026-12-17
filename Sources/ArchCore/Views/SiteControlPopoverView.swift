@@ -2,15 +2,6 @@ import SwiftUI
 
 public struct SiteControlPopoverView: View {
     @Bindable public var store: BrowserStore
-    @State private var activeTab: SectionTab = .overview
-
-    private enum SectionTab: String, CaseIterable, Identifiable {
-        case overview = "Site"
-        case passwords = "Passwords"
-        case adBlock = "AdBlock"
-        case darkMode = "Dark"
-        var id: String { rawValue }
-    }
 
     public init(store: BrowserStore) {
         self.store = store
@@ -35,21 +26,44 @@ public struct SiteControlPopoverView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Segmented Switcher (Site Control Center + Extensions)
-            Picker("", selection: $activeTab) {
-                ForEach(SectionTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+            // Icon + Label Segmented Tab Bar
+            HStack(spacing: 3) {
+                ForEach(SiteControlTab.allCases) { tab in
+                    let isSelected = store.siteControlActiveTab == tab
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            store.siteControlActiveTab = tab
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tab.iconName)
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(tab.rawValue)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5.5)
+                        .padding(.horizontal, 4)
+                        .background(
+                            isSelected ? Color.primary.opacity(0.12) : .clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
+            .padding(3)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.top, 11)
             .padding(.bottom, 8)
 
             Divider()
 
-            switch activeTab {
+            switch store.siteControlActiveTab {
             case .overview:
                 overviewContent
             case .passwords:
@@ -60,7 +74,7 @@ public struct SiteControlPopoverView: View {
                 DarkModePopoverView(store: store)
             }
         }
-        .frame(width: activeTab == .passwords ? 372 : 332)
+        .frame(width: 392)
     }
 
     private var overviewContent: some View {
@@ -178,7 +192,7 @@ public struct SiteControlPopoverView: View {
                 .controlSize(.small)
 
                 Button {
-                    activeTab = .adBlock
+                    store.siteControlActiveTab = .adBlock
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
@@ -216,7 +230,7 @@ public struct SiteControlPopoverView: View {
                 .controlSize(.small)
 
                 Button {
-                    activeTab = .darkMode
+                    store.siteControlActiveTab = .darkMode
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
@@ -242,8 +256,8 @@ public struct SiteControlPopoverView: View {
         let matchedCount = store.matchingBitwardenItemsForActiveSite.count
 
         return HStack(spacing: 10) {
-            Image(systemName: store.isBitwardenUnlocked ? "key.shield.fill" : "key.shield")
-                .font(.system(size: 14, weight: .medium))
+            Image(systemName: store.isBitwardenUnlocked ? "key.fill" : "key")
+                .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(store.isBitwardenUnlocked ? Color.accentColor : .secondary)
                 .frame(width: 26, height: 26)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
@@ -265,10 +279,7 @@ public struct SiteControlPopoverView: View {
             if !store.isBitwardenUnlocked && store.hasStoredBitwardenKeychainSession {
                 Button {
                     Task {
-                        await store.unlockBitwardenWithTouchID()
-                        if store.isBitwardenUnlocked {
-                            activeTab = .passwords
-                        }
+                        await store.unlockBitwardenWithTouchID(reopenSiteControlOnPasswords: true)
                     }
                 } label: {
                     Label("Touch ID", systemImage: "touchid")
@@ -280,7 +291,7 @@ public struct SiteControlPopoverView: View {
             }
 
             Button {
-                activeTab = .passwords
+                store.siteControlActiveTab = .passwords
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))

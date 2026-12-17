@@ -82,6 +82,24 @@ public enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum SiteControlTab: String, CaseIterable, Identifiable, Sendable {
+    case overview = "Site"
+    case passwords = "Passwords"
+    case adBlock = "AdBlock"
+    case darkMode = "Dark"
+
+    public var id: String { rawValue }
+
+    public var iconName: String {
+        switch self {
+        case .overview: return "globe"
+        case .passwords: return "key.fill"
+        case .adBlock: return "shield.lefthalf.filled"
+        case .darkMode: return "moon.fill"
+        }
+    }
+}
+
 public enum PendingWebAuthnPrompt: Identifiable, Sendable {
     case get(WebAuthnGetRequest)
     case create(WebAuthnCreateRequest)
@@ -138,6 +156,8 @@ public final class BrowserStore {
 
     public var isHistoryDrawerPresented: Bool = false
     public var activeLibrarySection: LibrarySection = .spaces
+    public var isSiteControlPresented: Bool = false
+    public var siteControlActiveTab: SiteControlTab = .overview
     public var history: [HistoryEntry] = []
 
     public var adBlockSettings: AdBlockSettings
@@ -1924,7 +1944,7 @@ public final class BrowserStore {
         }
     }
 
-    public func unlockBitwardenWithTouchID() async {
+    public func unlockBitwardenWithTouchID(reopenSiteControlOnPasswords: Bool = false) async {
         guard let cli = resolvedBitwardenCLIPath else {
             bitwardenErrorMessage = BitwardenError.cliNotFound.localizedDescription
             return
@@ -1933,6 +1953,9 @@ public final class BrowserStore {
             bitwardenErrorMessage = "初回のみマスターパスワードでアンロックすると、次回から Touch ID で開けます。"
             return
         }
+        let shouldRestorePopover = reopenSiteControlOnPasswords || isSiteControlPresented
+        let targetTab: SiteControlTab = reopenSiteControlOnPasswords ? .passwords : siteControlActiveTab
+
         isBitwardenBusy = true
         bitwardenErrorMessage = nil
         defer { isBitwardenBusy = false }
@@ -1967,6 +1990,14 @@ public final class BrowserStore {
             isBitwardenUnlocked = true
             await refreshBitwardenStatus()
             showToast("Bitwarden unlocked with Touch ID")
+
+            // Restore the Site Control popover cleanly if macOS's Touch ID sheet caused the transient NSPopover to dismiss
+            if shouldRestorePopover {
+                siteControlActiveTab = targetTab
+                NSApp.activate(ignoringOtherApps: true)
+                try? await Task.sleep(for: .milliseconds(120))
+                isSiteControlPresented = true
+            }
         } catch {
             bitwardenErrorMessage = error.localizedDescription
         }
@@ -2019,11 +2050,23 @@ public final class BrowserStore {
         showToast("Filled credentials for \(item.name)")
     }
 
+    public func copyBitwardenUsername(for item: BitwardenVaultItem) {
+        guard let username = item.login?.username, !username.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(username, forType: .string)
+        showToast("Copied username")
+    }
+
+    public func copyBitwardenPassword(for item: BitwardenVaultItem) {
+        guard let password = item.login?.password, !password.isEmpty else { return }
+        SecureClipboard.copySecret(password, clearAfterSeconds: 20)
+        showToast("Copied •••••••• (auto-clears in 20s)")
+    }
+
     public func copyBitwardenTOTP(for item: BitwardenVaultItem) {
         guard let secret = item.login?.totp, let code = TOTPGenerator.generate(from: secret) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code.digits, forType: .string)
-        showToast("Copied TOTP \(code.digits)")
+        SecureClipboard.copySecret(code.digits, clearAfterSeconds: 20)
+        showToast("Copied TOTP •••••• (auto-clears in 20s)")
     }
 
     private func handleWebAuthnCreate(_ req: WebAuthnCreateRequest) {

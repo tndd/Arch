@@ -26,7 +26,7 @@ public struct SettingsView: View {
 
             BitwardenSettingsTabView(store: store)
                 .tabItem {
-                    Label("Bitwarden", systemImage: "key.shield.fill")
+                    Label("Bitwarden", systemImage: "key.fill")
                 }
 
             ExperimentalSettingsTabView(store: store)

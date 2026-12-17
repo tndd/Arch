@@ -487,6 +487,22 @@ struct ArchCheck {
         check("TOTPGenerator matches RFC 6238 test vector", totpOK)
         check("BitwardenVaultItem domain & subdomain host matching works accurately", bwModelOK)
 
+        // 15. SecureClipboard concealed & transient pasteboard markers + key.fill SF Symbol validity
+        let clipboardOK = await MainActor.run { () -> Bool in
+            let pb = NSPasteboard.general
+            let prev = pb.string(forType: .string)
+            SecureClipboard.copySecret("test-secret-xyz", clearAfterSeconds: 0)
+            let types = pb.types ?? []
+            let hasConcealed = types.contains(SecureClipboard.concealedType)
+            let hasTransient = types.contains(SecureClipboard.transientType)
+            let readBack = pb.string(forType: .string) == "test-secret-xyz"
+            pb.clearContents()
+            if let prev { pb.setString(prev, forType: .string) }
+            let keyIconExists = NSImage(systemSymbolName: "key.fill", accessibilityDescription: nil) != nil
+            return hasConcealed && hasTransient && readBack && keyIconExists
+        }
+        check("SecureClipboard sets ConcealedType/TransientType pasteboard flags and key.fill SF Symbol exists", clipboardOK)
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

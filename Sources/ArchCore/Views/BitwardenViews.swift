@@ -32,8 +32,8 @@ public struct BitwardenPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(spacing: 8) {
-                Image(systemName: "key.shield.fill")
-                    .font(.system(size: 14, weight: .semibold))
+                Image(systemName: "key.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                 Text("Bitwarden")
                     .font(.system(size: 13.5, weight: .semibold))
@@ -153,7 +153,7 @@ public struct BitwardenPopoverView: View {
 
             if store.hasStoredBitwardenKeychainSession {
                 Button {
-                    Task { await store.unlockBitwardenWithTouchID() }
+                    Task { await store.unlockBitwardenWithTouchID(reopenSiteControlOnPasswords: embeddedInControlCenter) }
                 } label: {
                     HStack(spacing: 8) {
                         if store.isBitwardenBusy {
@@ -279,10 +279,12 @@ public struct BitwardenPopoverView: View {
 
     private func vaultItemRow(_ item: BitwardenVaultItem) -> some View {
         let totpCode = item.login?.totp.flatMap { TOTPGenerator.generate(from: $0) }
+        let hasUsername = !(item.login?.username?.isEmpty ?? true)
+        let hasPassword = !(item.login?.password?.isEmpty ?? true)
 
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(item.name)
                             .font(.system(size: 12.5, weight: .semibold))
@@ -294,15 +296,50 @@ public struct BitwardenPopoverView: View {
                                 .help("\(item.passkeys.count) Passkey(s) synced")
                         }
                     }
-                    if let user = item.login?.username, !user.isEmpty {
-                        Text(user)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let user = item.login?.username, !user.isEmpty {
+                            Text(user)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if hasPassword {
+                            Text("••••••••")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
 
                 Spacer(minLength: 4)
+
+                // Compact icon-only Copy Username button
+                if hasUsername {
+                    Button {
+                        store.copyBitwardenUsername(for: item)
+                    } label: {
+                        Image(systemName: "person")
+                            .font(.system(size: 11, weight: .medium))
+                            .frame(width: 24, height: 22)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("ユーザー名をコピー")
+                }
+
+                // Compact icon-only Copy Password button (concealed + auto-clears clipboard in 20s)
+                if hasPassword {
+                    Button {
+                        store.copyBitwardenPassword(for: item)
+                    } label: {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .frame(width: 24, height: 22)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("パスワードをコピー（黒丸保護・20秒で自動消去）")
+                }
 
                 Button("入力") {
                     store.autofillBitwardenItem(item)
@@ -322,15 +359,18 @@ public struct BitwardenPopoverView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("コピー") {
+                    Button {
                         store.copyBitwardenTOTP(for: item)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10.5))
+                    .buttonStyle(.plain)
+                    .help("TOTP コードをコピー（20秒で自動消去）")
                 }
             }
         }
-        .padding(8)
+        .padding(9)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 }
@@ -434,7 +474,7 @@ public struct PasskeyApprovalOverlayView: View {
 
             if store.hasStoredBitwardenKeychainSession {
                 Button {
-                    Task { await store.unlockBitwardenWithTouchID() }
+                    Task { await store.unlockBitwardenWithTouchID(reopenSiteControlOnPasswords: false) }
                 } label: {
                     Label("Touch ID で Bitwarden をアンロック", systemImage: "touchid")
                         .frame(maxWidth: .infinity)
@@ -563,7 +603,7 @@ public struct SavePasswordBannerOverlayView: View {
                     Spacer()
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Image(systemName: "key.shield.fill")
+                            Image(systemName: "key.fill")
                                 .foregroundStyle(Color.accentColor)
                             Text("Bitwarden にログインを保存しますか？")
                                 .font(.system(size: 13, weight: .semibold))

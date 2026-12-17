@@ -752,8 +752,6 @@ private struct SidebarURLBarView: View {
     let uiScale: CGFloat
     let palette: SidebarThemePalette
 
-    @State private var isSiteControlPresented: Bool = false
-
     var body: some View {
         let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
         let translationStatus = store.activeTabTranslationStatus
@@ -814,19 +812,19 @@ private struct SidebarURLBarView: View {
             }
 
             Button {
-                isSiteControlPresented.toggle()
+                store.isSiteControlPresented.toggle()
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 11.5 * uiScale, weight: .medium))
                         .foregroundStyle(
-                            (isSiteControlPresented || isDarkActive)
+                            (store.isSiteControlPresented || isDarkActive)
                                 ? palette.primaryText
                                 : palette.secondaryText
                         )
                         .frame(width: 22, height: 20)
                         .background(
-                            isSiteControlPresented ? palette.activeSurfaceFill : .clear,
+                            store.isSiteControlPresented ? palette.activeSurfaceFill : .clear,
                             in: RoundedRectangle(cornerRadius: 5)
                         )
                         .contentShape(Rectangle())
@@ -840,8 +838,8 @@ private struct SidebarURLBarView: View {
                 }
             }
             .buttonStyle(.plain)
-            .help("Site Control Center (Ad Blocker & Dark Mode)")
-            .popover(isPresented: $isSiteControlPresented, arrowEdge: .trailing) {
+            .help("Site Control Center (Passwords, Ad Blocker & Dark Mode)")
+            .popover(isPresented: $store.isSiteControlPresented, arrowEdge: .trailing) {
                 SiteControlPopoverView(store: store)
             }
         }
