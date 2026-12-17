@@ -753,6 +753,7 @@ private struct SidebarURLBarView: View {
     let palette: SidebarThemePalette
 
     @State private var isSiteControlPresented: Bool = false
+    @State private var isBitwardenPresented: Bool = false
 
     var body: some View {
         let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
@@ -824,6 +825,27 @@ private struct SidebarURLBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Copy URL (⌘⇧C)")
+            }
+
+            if store.bitwardenSettings.isEnabled {
+                Button {
+                    isBitwardenPresented.toggle()
+                } label: {
+                    Image(systemName: store.isBitwardenUnlocked ? "key.fill" : "key")
+                        .font(.system(size: 11 * uiScale, weight: .medium))
+                        .foregroundStyle(isBitwardenPresented ? palette.primaryText : palette.secondaryText)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            isBitwardenPresented ? palette.activeSurfaceFill : .clear,
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Bitwarden Passwords & Passkeys")
+                .popover(isPresented: $isBitwardenPresented, arrowEdge: .trailing) {
+                    BitwardenPopoverView(store: store)
+                }
             }
 
             Button {

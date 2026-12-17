@@ -42,6 +42,9 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
     public var onMetadataChanged: ((UUID, String?, String?) -> Void)?
     public var onOpenNewTab: ((URL, UUID) -> Void)?
     public var onDidFinishLoad: ((UUID, URL?) -> Void)?
+    public var onWebAuthnCreate: ((WebAuthnCreateRequest) -> Void)?
+    public var onWebAuthnGet: ((WebAuthnGetRequest) -> Void)?
+    public var onCredentialsSubmitted: ((String, String, String, String, String) -> Void)?
 
     private var observations: [NSKeyValueObservation] = []
 
@@ -53,7 +56,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         compiledAdBlock: CompiledAdBlockRules,
         darkModeSettings: DarkModeSettings,
         useOverlayScrollbars: Bool = true,
-        experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings()
+        experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings(),
+        bitwardenSettings: BitwardenSettings = BitwardenSettings()
     ) {
         self.tabID = tab.id
         self.spaceID = space.id
@@ -92,12 +96,15 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let weakHandler = WeakScriptMessageHandler(self)
         controller.add(weakHandler, name: "archAdBlock")
         controller.add(weakHandler, name: "archFavicon")
+        controller.add(weakHandler, name: "archWebAuthn")
+        controller.add(weakHandler, name: "archAutofill")
 
         updateUserScripts(
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlock,
             darkModeSettings: darkModeSettings,
-            useOverlayScrollbars: useOverlayScrollbars
+            useOverlayScrollbars: useOverlayScrollbars,
+            bitwardenSettings: bitwardenSettings
         )
 
         setupObservations()
@@ -119,6 +126,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView.uiDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAdBlock")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "archFavicon")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archWebAuthn")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "archAutofill")
         webView.removeFromSuperview()
     }
 
@@ -132,7 +141,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
         darkModeSettings: DarkModeSettings,
-        useOverlayScrollbars: Bool = true
+        useOverlayScrollbars: Bool = true,
+        bitwardenSettings: BitwardenSettings = BitwardenSettings()
     ) {
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
@@ -143,7 +153,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlock,
             darkModeSettings: darkModeSettings,
-            useOverlayScrollbars: useOverlayScrollbars
+            useOverlayScrollbars: useOverlayScrollbars,
+            bitwardenSettings: bitwardenSettings
         )
     }
 
@@ -151,7 +162,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
         darkModeSettings: DarkModeSettings,
-        useOverlayScrollbars: Bool = true
+        useOverlayScrollbars: Bool = true,
+        bitwardenSettings: BitwardenSettings = BitwardenSettings()
     ) {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
@@ -192,6 +204,18 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
             forMainFrameOnly: true
         )
         controller.addUserScript(faviconObserverScript)
+
+        if bitwardenSettings.isEnabled {
+            let vaultScript = WKUserScript(
+                source: WebAuthnBridge.userScriptSource(
+                    passkeyEnabled: bitwardenSettings.enablePasskeyBridge,
+                    promptSavePasswords: bitwardenSettings.promptToSavePasswords
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            controller.addUserScript(vaultScript)
+        }
     }
 
     private static let faviconExtractorJS: String = """
@@ -284,6 +308,22 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     public func spiDiagnostics() -> WebKitTabDiagnostics {
         WebKitSPI.inspectTab(webView)
+    }
+
+    public func resolveWebAuthnRequest(requestId: String, resultJSON: String) {
+        guard let idData = try? JSONEncoder().encode(requestId),
+              let idLiteral = String(data: idData, encoding: .utf8) else { return }
+        let js = "window.__archWebAuthnResolve && window.__archWebAuthnResolve(\(idLiteral), \(resultJSON));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    public func fillCredentials(username: String, password: String) {
+        guard let uData = try? JSONEncoder().encode(username),
+              let pData = try? JSONEncoder().encode(password),
+              let uLit = String(data: uData, encoding: .utf8),
+              let pLit = String(data: pData, encoding: .utf8) else { return }
+        let js = "window.__archFillCredentials && window.__archFillCredentials(\(uLit), \(pLit));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func setupObservations() {
@@ -432,6 +472,52 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
            let url = URL(string: href) {
             let normalized = rawHost.lowercased().hasPrefix("www.") ? String(rawHost.lowercased().dropFirst(4)) : rawHost.lowercased()
             FaviconCache.shared.registerLiveIconURL(url, forHost: normalized)
+            return
+        }
+
+        if message.name == "archWebAuthn",
+           let body = message.body as? [String: Any],
+           let action = body["action"] as? String,
+           let reqId = body["requestId"] as? String,
+           let origin = body["origin"] as? String,
+           let rpId = body["rpId"] as? String,
+           let challenge = body["challenge"] as? String {
+            if action == "create" {
+                let req = WebAuthnCreateRequest(
+                    id: reqId,
+                    tabID: tabID,
+                    origin: origin,
+                    rpId: rpId,
+                    rpName: (body["rpName"] as? String) ?? rpId,
+                    challengeBase64URL: challenge,
+                    userIdBase64URL: (body["userId"] as? String) ?? "",
+                    userName: (body["userName"] as? String) ?? "",
+                    userDisplayName: (body["userDisplayName"] as? String) ?? ""
+                )
+                onWebAuthnCreate?(req)
+            } else if action == "get" {
+                let req = WebAuthnGetRequest(
+                    id: reqId,
+                    tabID: tabID,
+                    origin: origin,
+                    rpId: rpId,
+                    challengeBase64URL: challenge,
+                    allowCredentialIDs: (body["allowCredentials"] as? [String]) ?? []
+                )
+                onWebAuthnGet?(req)
+            }
+            return
+        }
+
+        if message.name == "archAutofill",
+           let body = message.body as? [String: Any],
+           (body["action"] as? String) == "credentialsSubmitted",
+           let url = body["url"] as? String,
+           let host = body["host"] as? String,
+           let password = body["password"] as? String {
+            let title = (body["title"] as? String) ?? host
+            let username = (body["username"] as? String) ?? ""
+            onCredentialsSubmitted?(url, host, title, username, password)
         }
     }
 }

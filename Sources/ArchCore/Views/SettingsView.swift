@@ -24,6 +24,11 @@ public struct SettingsView: View {
                     Label("Power", systemImage: "leaf.fill")
                 }
 
+            BitwardenSettingsTabView(store: store)
+                .tabItem {
+                    Label("Bitwarden", systemImage: "key.shield.fill")
+                }
+
             ExperimentalSettingsTabView(store: store)
                 .tabItem {
                     Label("Experimental", systemImage: "cpu")

@@ -62,8 +62,20 @@ public struct MainWindowView: View {
             // Isolated toast observer so showing/hiding toasts never re-evaluates MainWindowView or WebViewContainer
             ToastOverlayView(store: store)
                 .zIndex(30)
+
+            // Isolated Bitwarden Save Password & WebAuthn Passkey overlays
+            SavePasswordBannerOverlayView(store: store)
+                .zIndex(35)
+
+            PasskeyApprovalOverlayView(store: store)
+                .zIndex(40)
         }
-        .background(WindowChromeConfigurator())
+        .background(
+            WindowChromeConfigurator(
+                onNavigateBack: { store.goBack() },
+                onNavigateForward: { store.goForward() }
+            )
+        )
         .sheet(isPresented: $store.isSpaceEditorPresented) {
             SpaceEditorSheet(store: store)
         }

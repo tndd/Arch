@@ -1,6 +1,7 @@
 import AppKit
 import ArchCore
 import CoreGraphics
+import CryptoKit
 import Foundation
 @preconcurrency import WebKit
 
@@ -418,6 +419,73 @@ struct ArchCheck {
         check("Phase B WebKitSPI runtime probe detects all core macOS 15 SPIs & _WKFeatures", coreSPIsPresent)
         check("Phase B Crash-Loop Safe Mode watchdog engages after 2 incomplete boots and resets cleanly", safeModeOK)
         check("Phase B ExperimentalEngineSettings applies to WKWebView and persists cleanly", spiSettingsOK)
+
+        // 14. Bitwarden Passkey WebAuthn P-256 create + assertion signature verification & RFC 6238 TOTP
+        let (webAuthnOK, totpOK, bwModelOK) = { () -> (Bool, Bool, Bool) in
+            let createReq = WebAuthnCreateRequest(
+                id: "req-create-1",
+                tabID: UUID(),
+                origin: "https://github.com",
+                rpId: "github.com",
+                rpName: "GitHub",
+                challengeBase64URL: Data("test-challenge-create".utf8).base64URLEncodedString(),
+                userIdBase64URL: Data("user-123".utf8).base64URLEncodedString(),
+                userName: "tau@example.com",
+                userDisplayName: "Tau"
+            )
+            let webAuthnPassed: Bool = {
+                guard let reg = try? WebAuthnBridge.createPasskey(for: createReq) else { return false }
+                let getReq = WebAuthnGetRequest(
+                    id: "req-get-1",
+                    tabID: createReq.tabID,
+                    origin: "https://github.com",
+                    rpId: "github.com",
+                    challengeBase64URL: Data("test-challenge-get".utf8).base64URLEncodedString(),
+                    allowCredentialIDs: [reg.credentialIDBase64URL]
+                )
+                guard let assertion = try? WebAuthnBridge.signAssertion(for: getReq, credential: reg.bitwardenCredential),
+                      let payloadData = assertion.responsePayloadJSON.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+                      let resp = json["response"] as? [String: Any],
+                      let sigB64 = resp["signature"] as? String,
+                      let authB64 = resp["authenticatorData"] as? String,
+                      let clientB64 = resp["clientDataJSON"] as? String,
+                      let sigData = Data(base64URLEncoded: sigB64),
+                      let authData = Data(base64URLEncoded: authB64),
+                      let clientData = Data(base64URLEncoded: clientB64),
+                      let pkcs8 = Data(base64URLEncoded: reg.bitwardenCredential.keyValue),
+                      let privKey = try? CryptoKit.P256.Signing.PrivateKey(derRepresentation: pkcs8),
+                      let ecdsaSig = try? CryptoKit.P256.Signing.ECDSASignature(derRepresentation: sigData) else {
+                    return false
+                }
+                var signedBlob = authData
+                signedBlob.append(Data(CryptoKit.SHA256.hash(data: clientData)))
+                return privKey.publicKey.isValidSignature(ecdsaSig, for: signedBlob)
+                    && reg.bitwardenCredential.rpId == "github.com"
+                    && reg.bitwardenCredential.keyCurve == "P-256"
+            }()
+
+            // RFC 6238 official SHA-1 test vector: secret "12345678901234567890" (Base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ) at t=59 => 287082 (6 digits)
+            let totpCode = TOTPGenerator.generate(
+                from: "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30",
+                now: Date(timeIntervalSince1970: 59)
+            )
+            let totpPassed = (totpCode?.digits == "287082")
+
+            let item = BitwardenVaultItem(
+                id: "item-1",
+                name: "GitHub",
+                login: BitwardenLogin(uris: [BitwardenURI(uri: "https://github.com/login")], username: "tau")
+            )
+            let matchPassed = item.matchesHost("github.com")
+                && item.matchesHost("gist.github.com")
+                && !item.matchesHost("gitlab.com")
+
+            return (webAuthnPassed, totpPassed, matchPassed)
+        }()
+        check("WebAuthnBridge generates valid Bitwarden PKCS#8 P-256 Passkey & cryptographically verifiable assertion", webAuthnOK)
+        check("TOTPGenerator matches RFC 6238 test vector", totpOK)
+        check("BitwardenVaultItem domain & subdomain host matching works accurately", bwModelOK)
 
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {

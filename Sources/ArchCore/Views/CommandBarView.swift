@@ -129,6 +129,12 @@ public struct CommandBarView: View {
             .action(id: "toggle-compositing-hud", title: "Toggle Compositing Borders & Repaint HUD", icon: "square.grid.3x3") {
                 store.toggleCompositingBordersHUD()
             },
+            .action(id: "bitwarden-sync", title: "Bitwarden: Sync Vault & Passkeys", icon: "arrow.triangle.2.circlepath") {
+                Task { await store.syncBitwarden() }
+            },
+            .action(id: "bitwarden-lock", title: "Bitwarden: Lock Vault", icon: "lock.fill") {
+                Task { await store.lockBitwarden() }
+            },
             .action(id: "new-space", title: "Create New Space (⌘⇧N)", icon: "plus.square.on.square") {
                 store.editingSpaceID = nil
                 store.isSpaceEditorPresented = true

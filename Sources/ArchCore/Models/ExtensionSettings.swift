@@ -367,5 +367,40 @@ public struct ExperimentalEngineSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct BitwardenSettings: Codable, Equatable, Sendable {
+    public var isEnabled: Bool
+    /// Optional explicit path to `bw` CLI binary (empty = auto-detect Homebrew/PATH).
+    public var cliPath: String
+    /// Vault server URL (default official Bitwarden cloud; also supports Vaultwarden self-hosted URLs).
+    public var serverURL: String
+    /// Intercept `navigator.credentials.get/create` to sign & save Passkeys with Bitwarden Vault + Touch ID.
+    public var enablePasskeyBridge: Bool
+    /// Offer to save newly submitted username/password forms into Bitwarden.
+    public var promptToSavePasswords: Bool
+    /// Require Touch ID (or macOS user authentication) before unlocking saved session or signing a Passkey.
+    public var requireTouchIDForPasskeys: Bool
+    /// Store `BW_SESSION` token in macOS Keychain for fast Touch ID unlock across restarts.
+    public var rememberSessionInKeychain: Bool
+
+    public init(
+        isEnabled: Bool = true,
+        cliPath: String = "",
+        serverURL: String = "https://vault.bitwarden.com",
+        enablePasskeyBridge: Bool = true,
+        promptToSavePasswords: Bool = true,
+        requireTouchIDForPasskeys: Bool = true,
+        rememberSessionInKeychain: Bool = true
+    ) {
+        self.isEnabled = isEnabled
+        self.cliPath = cliPath
+        self.serverURL = serverURL
+        self.enablePasskeyBridge = enablePasskeyBridge
+        self.promptToSavePasswords = promptToSavePasswords
+        self.requireTouchIDForPasskeys = requireTouchIDForPasskeys
+        self.rememberSessionInKeychain = rememberSessionInKeychain
+    }
+}
+
+
 
 

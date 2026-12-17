@@ -16,6 +16,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     public var translationSettings: TranslationSettings
     public var powerSettings: PowerSettings
     public var experimentalSettings: ExperimentalEngineSettings
+    public var bitwardenSettings: BitwardenSettings
     public var siteZoomLevels: [String: Double]
 
     public init(
@@ -29,6 +30,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         translationSettings: TranslationSettings = TranslationSettings(),
         powerSettings: PowerSettings = PowerSettings(),
         experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings(),
+        bitwardenSettings: BitwardenSettings = BitwardenSettings(),
         siteZoomLevels: [String: Double] = [:]
     ) {
         self.spaces = spaces
@@ -41,11 +43,12 @@ public struct PersistedBrowserState: Codable, Sendable {
         self.translationSettings = translationSettings
         self.powerSettings = powerSettings
         self.experimentalSettings = experimentalSettings
+        self.bitwardenSettings = bitwardenSettings
         self.siteZoomLevels = siteZoomLevels
     }
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, powerSettings, experimentalSettings, siteZoomLevels
+        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, powerSettings, experimentalSettings, bitwardenSettings, siteZoomLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +65,7 @@ public struct PersistedBrowserState: Codable, Sendable {
             ?? TranslationSettings(targetLanguage: decodedAppearance.translationTargetLanguage)
         powerSettings = try c.decodeIfPresent(PowerSettings.self, forKey: .powerSettings) ?? PowerSettings()
         experimentalSettings = try c.decodeIfPresent(ExperimentalEngineSettings.self, forKey: .experimentalSettings) ?? ExperimentalEngineSettings()
+        bitwardenSettings = try c.decodeIfPresent(BitwardenSettings.self, forKey: .bitwardenSettings) ?? BitwardenSettings()
         siteZoomLevels = try c.decodeIfPresent([String: Double].self, forKey: .siteZoomLevels) ?? [:]
     }
 }
@@ -76,6 +80,41 @@ public enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
     case spaces = "スペース"
     case history = "履歴"
     public var id: String { rawValue }
+}
+
+public enum PendingWebAuthnPrompt: Identifiable, Sendable {
+    case get(WebAuthnGetRequest)
+    case create(WebAuthnCreateRequest)
+
+    public var id: String {
+        switch self {
+        case .get(let req): return req.id
+        case .create(let req): return req.id
+        }
+    }
+
+    public var tabID: UUID {
+        switch self {
+        case .get(let req): return req.tabID
+        case .create(let req): return req.tabID
+        }
+    }
+
+    public var rpId: String {
+        switch self {
+        case .get(let req): return req.rpId
+        case .create(let req): return req.rpId
+        }
+    }
+}
+
+public struct PendingSavePasswordPrompt: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let urlString: String
+    public let host: String
+    public let title: String
+    public let username: String
+    public let password: String
 }
 
 @MainActor
@@ -107,9 +146,22 @@ public final class BrowserStore {
     public var translationSettings: TranslationSettings
     public var powerSettings: PowerSettings
     public var experimentalSettings: ExperimentalEngineSettings
+    public var bitwardenSettings: BitwardenSettings
     public var spiSafeModeRevision: Int = 0
     public var siteZoomLevels: [String: Double]
     public var compiledRuleCount: Int = 0
+
+    // Bitwarden Vault runtime state (never persisted in state.json)
+    public var bitwardenStatus: BitwardenCLIStatus?
+    public var bitwardenItems: [BitwardenVaultItem] = []
+    public var isBitwardenUnlocked: Bool = false
+    public var isBitwardenBusy: Bool = false
+    public var bitwardenErrorMessage: String?
+    public var pendingWebAuthnPrompt: PendingWebAuthnPrompt?
+    public var pendingSavePasswordPrompt: PendingSavePasswordPrompt?
+
+    @ObservationIgnored
+    private var bitwardenSessionToken: String?
     public var toastMessage: String?
     public var dismissedDRMDomains: Set<String> = []
 
@@ -174,6 +226,7 @@ public final class BrowserStore {
             self.translationSettings = loaded.translationSettings
             self.powerSettings = loaded.powerSettings
             self.experimentalSettings = loaded.experimentalSettings
+            self.bitwardenSettings = loaded.bitwardenSettings
             self.siteZoomLevels = loaded.siteZoomLevels
         } else {
             let defaults = Self.makeDefaultSpaces()
@@ -188,6 +241,7 @@ public final class BrowserStore {
             self.translationSettings = TranslationSettings()
             self.powerSettings = PowerSettings()
             self.experimentalSettings = ExperimentalEngineSettings()
+            self.bitwardenSettings = BitwardenSettings()
             self.siteZoomLevels = [:]
         }
 
@@ -198,6 +252,7 @@ public final class BrowserStore {
         if enableWebKitCompilation {
             Task { @MainActor [weak self] in
                 await self?.recompileAdBlocker(reloadActive: false)
+                await self?.refreshBitwardenStatus()
             }
             startIdleSleepMonitor()
         }
@@ -284,7 +339,8 @@ public final class BrowserStore {
             compiledAdBlock: compiledAdBlockRules,
             darkModeSettings: darkModeSettings,
             useOverlayScrollbars: appearanceSettings.useOverlayScrollbars,
-            experimentalSettings: experimentalSettings
+            experimentalSettings: experimentalSettings,
+            bitwardenSettings: bitwardenSettings
         )
 
         managed.onMetadataChanged = { [weak self] tabID, title, urlString in
@@ -295,6 +351,15 @@ public final class BrowserStore {
         }
         managed.onDidFinishLoad = { [weak self] tabID, url in
             self?.handleTabDidFinishLoad(tabID: tabID, url: url)
+        }
+        managed.onWebAuthnCreate = { [weak self] req in
+            self?.handleWebAuthnCreate(req)
+        }
+        managed.onWebAuthnGet = { [weak self] req in
+            self?.handleWebAuthnGet(req)
+        }
+        managed.onCredentialsSubmitted = { [weak self] url, host, title, username, password in
+            self?.handleCredentialsSubmitted(url: url, host: host, title: title, username: username, password: password)
         }
 
         managedTabs[tab.id] = managed
@@ -1156,7 +1221,8 @@ public final class BrowserStore {
                 adBlockSettings: adBlockSettings,
                 compiledAdBlock: compiled,
                 darkModeSettings: darkModeSettings,
-                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
+                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars,
+                bitwardenSettings: bitwardenSettings
             )
         }
         if reloadActive {
@@ -1209,7 +1275,8 @@ public final class BrowserStore {
                 adBlockSettings: adBlockSettings,
                 compiledAdBlock: compiledAdBlockRules,
                 darkModeSettings: darkModeSettings,
-                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
+                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars,
+                bitwardenSettings: bitwardenSettings
             )
             managed.applyDarkModeLive(settings: darkModeSettings)
         }
@@ -1222,7 +1289,8 @@ public final class BrowserStore {
                 adBlockSettings: adBlockSettings,
                 compiledAdBlock: compiledAdBlockRules,
                 darkModeSettings: darkModeSettings,
-                useOverlayScrollbars: enabled
+                useOverlayScrollbars: enabled,
+                bitwardenSettings: bitwardenSettings
             )
             managed.applyOverlayScrollbarLive(isEnabled: enabled)
         }
@@ -1748,6 +1816,335 @@ public final class BrowserStore {
         return suspended
     }
 
+    // MARK: - Bitwarden Sync, Autofill & WebAuthn Passkey Bridge
+
+    public var resolvedBitwardenCLIPath: String? {
+        BitwardenBridge.resolveCLIPath(customPath: bitwardenSettings.cliPath)
+    }
+
+    public var hasStoredBitwardenKeychainSession: Bool {
+        BitwardenKeychain.loadSession() != nil
+    }
+
+    public var matchingBitwardenItemsForActiveSite: [BitwardenVaultItem] {
+        guard isBitwardenUnlocked else { return [] }
+        return bitwardenItems.filter { $0.matchesHost(activeHost) }
+    }
+
+    public func matchingPasskeys(for request: WebAuthnGetRequest) -> [BitwardenFido2Credential] {
+        let rp = request.rpId.lowercased()
+        let allowSet = Set(request.allowCredentialIDs)
+        var results: [BitwardenFido2Credential] = []
+        for item in bitwardenItems {
+            for cred in item.passkeys {
+                let credRP = cred.rpId.lowercased()
+                let rpMatch = (rp == credRP || rp.hasSuffix("." + credRP) || credRP.hasSuffix("." + rp))
+                guard rpMatch else { continue }
+                if !allowSet.isEmpty {
+                    if allowSet.contains(cred.credentialIDBase64URL) || allowSet.contains(cred.credentialId) {
+                        results.append(cred)
+                    }
+                } else {
+                    results.append(cred)
+                }
+            }
+        }
+        return results
+    }
+
+    public func updateBitwardenSettings(_ mutate: (inout BitwardenSettings) -> Void) {
+        mutate(&bitwardenSettings)
+        if !bitwardenSettings.rememberSessionInKeychain {
+            BitwardenKeychain.deleteSession()
+        }
+        for managed in managedTabs.values {
+            managed.updateUserScripts(
+                adBlockSettings: adBlockSettings,
+                compiledAdBlock: compiledAdBlockRules,
+                darkModeSettings: darkModeSettings,
+                useOverlayScrollbars: appearanceSettings.useOverlayScrollbars,
+                bitwardenSettings: bitwardenSettings
+            )
+        }
+        scheduleSave()
+    }
+
+    public func refreshBitwardenStatus() async {
+        guard let cli = resolvedBitwardenCLIPath else {
+            bitwardenStatus = nil
+            isBitwardenUnlocked = false
+            return
+        }
+        do {
+            let st = try await BitwardenBridge.status(cliPath: cli, session: bitwardenSessionToken)
+            bitwardenStatus = st
+            isBitwardenUnlocked = (st.status == "unlocked" && bitwardenSessionToken != nil)
+            bitwardenErrorMessage = nil
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func configureBitwardenServer(_ url: String) async {
+        updateBitwardenSettings { $0.serverURL = url }
+        guard let cli = resolvedBitwardenCLIPath else { return }
+        isBitwardenBusy = true
+        defer { isBitwardenBusy = false }
+        do {
+            try await BitwardenBridge.configureServer(cliPath: cli, serverURL: url)
+            await refreshBitwardenStatus()
+            showToast("Updated Bitwarden server")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func unlockBitwarden(masterPassword: String) async {
+        guard let cli = resolvedBitwardenCLIPath else {
+            bitwardenErrorMessage = BitwardenError.cliNotFound.localizedDescription
+            return
+        }
+        isBitwardenBusy = true
+        bitwardenErrorMessage = nil
+        defer { isBitwardenBusy = false }
+        do {
+            let session = try await BitwardenBridge.unlock(cliPath: cli, masterPassword: masterPassword)
+            bitwardenSessionToken = session
+            if bitwardenSettings.rememberSessionInKeychain {
+                BitwardenKeychain.saveSession(session)
+            }
+            try await BitwardenBridge.sync(cliPath: cli, session: session)
+            bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: session)
+            isBitwardenUnlocked = true
+            await refreshBitwardenStatus()
+            showToast("Bitwarden unlocked (\(bitwardenItems.count) logins)")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func unlockBitwardenWithTouchID() async {
+        guard let cli = resolvedBitwardenCLIPath else {
+            bitwardenErrorMessage = BitwardenError.cliNotFound.localizedDescription
+            return
+        }
+        guard let saved = BitwardenKeychain.loadSession(), !saved.isEmpty else {
+            bitwardenErrorMessage = "No saved session in Keychain. Unlock once with your Master Password."
+            return
+        }
+        isBitwardenBusy = true
+        bitwardenErrorMessage = nil
+        defer { isBitwardenBusy = false }
+        do {
+            try await BitwardenKeychain.authenticateWithBiometrics(reason: "Unlock Bitwarden Vault in Arch")
+            let st = try await BitwardenBridge.status(cliPath: cli, session: saved)
+            guard st.status == "unlocked" else {
+                BitwardenKeychain.deleteSession()
+                bitwardenErrorMessage = "Saved session expired. Please unlock with your Master Password."
+                return
+            }
+            bitwardenSessionToken = saved
+            bitwardenStatus = st
+            try await BitwardenBridge.sync(cliPath: cli, session: saved)
+            bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: saved)
+            isBitwardenUnlocked = true
+            showToast("Bitwarden unlocked with Touch ID")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func syncBitwarden() async {
+        guard let cli = resolvedBitwardenCLIPath, let session = bitwardenSessionToken else {
+            bitwardenErrorMessage = BitwardenError.notUnlocked.localizedDescription
+            return
+        }
+        isBitwardenBusy = true
+        bitwardenErrorMessage = nil
+        defer { isBitwardenBusy = false }
+        do {
+            try await BitwardenBridge.sync(cliPath: cli, session: session)
+            bitwardenItems = try await BitwardenBridge.listLoginItems(cliPath: cli, session: session)
+            await refreshBitwardenStatus()
+            showToast("Synced Bitwarden (\(bitwardenItems.count) logins)")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func lockBitwarden() async {
+        bitwardenSessionToken = nil
+        bitwardenItems = []
+        isBitwardenUnlocked = false
+        bitwardenErrorMessage = nil
+        BitwardenKeychain.deleteSession()
+        if let cli = resolvedBitwardenCLIPath {
+            await BitwardenBridge.lock(cliPath: cli)
+            await refreshBitwardenStatus()
+        }
+        showToast("Bitwarden locked")
+    }
+
+    public func autofillBitwardenItem(_ item: BitwardenVaultItem) {
+        guard let managed = activeManagedTab, let login = item.login else { return }
+        managed.fillCredentials(username: login.username ?? "", password: login.password ?? "")
+        showToast("Filled credentials for \(item.name)")
+    }
+
+    public func copyBitwardenTOTP(for item: BitwardenVaultItem) {
+        guard let secret = item.login?.totp, let code = TOTPGenerator.generate(from: secret) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code.digits, forType: .string)
+        showToast("Copied TOTP \(code.digits)")
+    }
+
+    private func handleWebAuthnCreate(_ req: WebAuthnCreateRequest) {
+        guard bitwardenSettings.isEnabled, bitwardenSettings.enablePasskeyBridge else {
+            managedTabs[req.tabID]?.resolveWebAuthnRequest(requestId: req.id, resultJSON: #"{"fallback":true}"#)
+            return
+        }
+        pendingWebAuthnPrompt = .create(req)
+    }
+
+    private func handleWebAuthnGet(_ req: WebAuthnGetRequest) {
+        guard bitwardenSettings.isEnabled, bitwardenSettings.enablePasskeyBridge else {
+            managedTabs[req.tabID]?.resolveWebAuthnRequest(requestId: req.id, resultJSON: #"{"fallback":true}"#)
+            return
+        }
+        pendingWebAuthnPrompt = .get(req)
+    }
+
+    public func approveWebAuthnGet(credential: BitwardenFido2Credential) async {
+        guard case .get(let req) = pendingWebAuthnPrompt else { return }
+        do {
+            if bitwardenSettings.requireTouchIDForPasskeys {
+                try await BitwardenKeychain.authenticateWithBiometrics(
+                    reason: "Sign in to \(req.rpId) with Bitwarden Passkey (\(credential.displayAccount))"
+                )
+            }
+            let result = try WebAuthnBridge.signAssertion(for: req, credential: credential)
+            pendingWebAuthnPrompt = nil
+            managedTabs[req.tabID]?.resolveWebAuthnRequest(
+                requestId: req.id,
+                resultJSON: "{\"payload\":\(result.responsePayloadJSON)}"
+            )
+            showToast("Signed in with Bitwarden Passkey")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func approveWebAuthnCreate() async {
+        guard case .create(let req) = pendingWebAuthnPrompt else { return }
+        guard let cli = resolvedBitwardenCLIPath, let session = bitwardenSessionToken, isBitwardenUnlocked else {
+            bitwardenErrorMessage = BitwardenError.notUnlocked.localizedDescription
+            return
+        }
+        isBitwardenBusy = true
+        bitwardenErrorMessage = nil
+        defer { isBitwardenBusy = false }
+        do {
+            if bitwardenSettings.requireTouchIDForPasskeys {
+                try await BitwardenKeychain.authenticateWithBiometrics(
+                    reason: "Create and save Passkey for \(req.rpId) in Bitwarden"
+                )
+            }
+            let reg = try WebAuthnBridge.createPasskey(for: req)
+            let existing = bitwardenItems.first { item in
+                item.matchesHost(req.rpId)
+                    && (req.userName.isEmpty || (item.login?.username?.lowercased() == req.userName.lowercased()))
+            }
+            let savedItem = try await BitwardenBridge.savePasskey(
+                cliPath: cli,
+                session: session,
+                credential: reg.bitwardenCredential,
+                origin: req.origin,
+                existingItem: existing
+            )
+            if let idx = bitwardenItems.firstIndex(where: { $0.id == savedItem.id }) {
+                bitwardenItems[idx] = savedItem
+            } else {
+                bitwardenItems.insert(savedItem, at: 0)
+            }
+            pendingWebAuthnPrompt = nil
+            managedTabs[req.tabID]?.resolveWebAuthnRequest(
+                requestId: req.id,
+                resultJSON: "{\"payload\":\(reg.responsePayloadJSON)}"
+            )
+            showToast("Saved new Passkey to Bitwarden")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func fallbackWebAuthnToSystem() {
+        guard let prompt = pendingWebAuthnPrompt else { return }
+        pendingWebAuthnPrompt = nil
+        managedTabs[prompt.tabID]?.resolveWebAuthnRequest(requestId: prompt.id, resultJSON: #"{"fallback":true}"#)
+    }
+
+    public func cancelWebAuthnPrompt() {
+        guard let prompt = pendingWebAuthnPrompt else { return }
+        pendingWebAuthnPrompt = nil
+        managedTabs[prompt.tabID]?.resolveWebAuthnRequest(
+            requestId: prompt.id,
+            resultJSON: #"{"error":"The operation was cancelled by the user.","errorName":"NotAllowedError"}"#
+        )
+    }
+
+    private func handleCredentialsSubmitted(url: String, host: String, title: String, username: String, password: String) {
+        guard bitwardenSettings.isEnabled,
+              bitwardenSettings.promptToSavePasswords,
+              isBitwardenUnlocked else { return }
+
+        // Skip prompt if exact host + username + password is already stored in Bitwarden
+        let alreadySaved = bitwardenItems.contains { item in
+            item.matchesHost(host)
+                && (item.login?.password == password)
+                && (username.isEmpty || item.login?.username?.lowercased() == username.lowercased())
+        }
+        guard !alreadySaved else { return }
+
+        pendingSavePasswordPrompt = PendingSavePasswordPrompt(
+            urlString: url,
+            host: host,
+            title: title,
+            username: username,
+            password: password
+        )
+    }
+
+    public func confirmSavePasswordToBitwarden() async {
+        guard let prompt = pendingSavePasswordPrompt,
+              let cli = resolvedBitwardenCLIPath,
+              let session = bitwardenSessionToken else {
+            pendingSavePasswordPrompt = nil
+            return
+        }
+        isBitwardenBusy = true
+        defer { isBitwardenBusy = false }
+        do {
+            let item = try await BitwardenBridge.createPasswordItem(
+                cliPath: cli,
+                session: session,
+                name: prompt.host,
+                urlString: prompt.urlString,
+                username: prompt.username,
+                password: prompt.password
+            )
+            bitwardenItems.insert(item, at: 0)
+            pendingSavePasswordPrompt = nil
+            showToast("Saved login for \(prompt.host) to Bitwarden")
+        } catch {
+            bitwardenErrorMessage = error.localizedDescription
+            showToast("Failed to save login to Bitwarden")
+        }
+    }
+
+    public func dismissSavePasswordPrompt() {
+        pendingSavePasswordPrompt = nil
+    }
+
     // MARK: - Persistence
 
     private func scheduleSave() {
@@ -1763,6 +2160,7 @@ public final class BrowserStore {
             translationSettings: translationSettings,
             powerSettings: powerSettings,
             experimentalSettings: experimentalSettings,
+            bitwardenSettings: bitwardenSettings,
             siteZoomLevels: siteZoomLevels
         )
         let url = stateFileURL
@@ -1785,6 +2183,7 @@ public final class BrowserStore {
             translationSettings: translationSettings,
             powerSettings: powerSettings,
             experimentalSettings: experimentalSettings,
+            bitwardenSettings: bitwardenSettings,
             siteZoomLevels: siteZoomLevels
         )
         Self.saveState(snapshot, to: stateFileURL)

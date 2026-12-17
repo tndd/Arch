@@ -1,0 +1,488 @@
+import Foundation
+import LocalAuthentication
+import Security
+
+// MARK: - Bitwarden Vault Models (Matches Official `bw list items` JSON Schema)
+
+public struct BitwardenURI: Codable, Equatable, Sendable {
+    public var uri: String?
+    public var match: Int?
+
+    public init(uri: String?, match: Int? = nil) {
+        self.uri = uri
+        self.match = match
+    }
+}
+
+public struct BitwardenFido2Credential: Codable, Equatable, Identifiable, Sendable {
+    public var credentialId: String
+    public var keyType: String
+    public var keyAlgorithm: String
+    public var keyCurve: String
+    /// Base64URL-encoded PKCS#8 DER ECDSA P-256 private key.
+    public var keyValue: String
+    public var rpId: String
+    public var rpName: String?
+    public var counter: String?
+    public var userHandle: String?
+    public var userName: String?
+    public var userDisplayName: String?
+    public var discoverable: String?
+    public var creationDate: String?
+
+    public var id: String { credentialId }
+
+    public var displayAccount: String {
+        if let u = userName, !u.isEmpty { return u }
+        if let d = userDisplayName, !d.isEmpty { return d }
+        return rpName ?? rpId
+    }
+
+    /// Bitwarden stores `credentialId` as a UUID string (e.g. `xxxxxxxx-xxxx-...`) or Base64URL.
+    public var rawCredentialIDData: Data {
+        if let uuid = UUID(uuidString: credentialId) {
+            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        }
+        if let decoded = Data(base64URLEncoded: credentialId) {
+            return decoded
+        }
+        return Data(credentialId.utf8)
+    }
+
+    public var credentialIDBase64URL: String {
+        rawCredentialIDData.base64URLEncodedString()
+    }
+
+    public init(
+        credentialId: String,
+        keyType: String = "public-key",
+        keyAlgorithm: String = "ECDSA",
+        keyCurve: String = "P-256",
+        keyValue: String,
+        rpId: String,
+        rpName: String? = nil,
+        counter: String? = "0",
+        userHandle: String? = nil,
+        userName: String? = nil,
+        userDisplayName: String? = nil,
+        discoverable: String? = "true",
+        creationDate: String? = nil
+    ) {
+        self.credentialId = credentialId
+        self.keyType = keyType
+        self.keyAlgorithm = keyAlgorithm
+        self.keyCurve = keyCurve
+        self.keyValue = keyValue
+        self.rpId = rpId
+        self.rpName = rpName
+        self.counter = counter
+        self.userHandle = userHandle
+        self.userName = userName
+        self.userDisplayName = userDisplayName
+        self.discoverable = discoverable
+        self.creationDate = creationDate
+    }
+}
+
+public struct BitwardenLogin: Codable, Equatable, Sendable {
+    public var uris: [BitwardenURI]?
+    public var username: String?
+    public var password: String?
+    public var totp: String?
+    public var fido2Credentials: [BitwardenFido2Credential]?
+
+    public init(
+        uris: [BitwardenURI]? = nil,
+        username: String? = nil,
+        password: String? = nil,
+        totp: String? = nil,
+        fido2Credentials: [BitwardenFido2Credential]? = nil
+    ) {
+        self.uris = uris
+        self.username = username
+        self.password = password
+        self.totp = totp
+        self.fido2Credentials = fido2Credentials
+    }
+}
+
+public struct BitwardenVaultItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var type: Int
+    public var name: String
+    public var notes: String?
+    public var login: BitwardenLogin?
+
+    public init(id: String, type: Int = 1, name: String, notes: String? = nil, login: BitwardenLogin? = nil) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.notes = notes
+        self.login = login
+    }
+
+    public var passkeys: [BitwardenFido2Credential] {
+        login?.fido2Credentials ?? []
+    }
+
+    public func matchesHost(_ rawHost: String?) -> Bool {
+        guard let host = rawHost?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
+            return false
+        }
+        let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        if let uris = login?.uris {
+            for entry in uris {
+                guard let uriStr = entry.uri, !uriStr.isEmpty else { continue }
+                let itemHost: String
+                if let parsed = URL(string: uriStr)?.host ?? URL(string: "https://\(uriStr)")?.host {
+                    let h = parsed.lowercased()
+                    itemHost = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+                } else {
+                    itemHost = uriStr.lowercased()
+                }
+                if cleanHost == itemHost || cleanHost.hasSuffix("." + itemHost) || itemHost.hasSuffix("." + cleanHost) {
+                    return true
+                }
+            }
+        }
+        for cred in passkeys {
+            let rp = cred.rpId.lowercased()
+            if cleanHost == rp || cleanHost.hasSuffix("." + rp) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+public struct BitwardenCLIStatus: Codable, Equatable, Sendable {
+    public var serverUrl: String?
+    public var lastSync: String?
+    public var userEmail: String?
+    public var status: String // "unauthenticated", "locked", "unlocked"
+}
+
+public enum BitwardenError: LocalizedError {
+    case cliNotFound
+    case notUnlocked
+    case commandFailed(String)
+    case touchIDFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .cliNotFound:
+            return "Bitwarden CLI (`bw`) not found. Install via `brew install bitwarden-cli`."
+        case .notUnlocked:
+            return "Bitwarden vault is locked. Unlock with Master Password or Touch ID first."
+        case .commandFailed(let msg):
+            return msg.isEmpty ? "Bitwarden CLI command failed" : msg
+        case .touchIDFailed(let msg):
+            return msg
+        }
+    }
+}
+
+// MARK: - Keychain Session & Touch ID Helper
+
+public enum BitwardenKeychain {
+    private static let service = "dev.arch.browser.bitwarden"
+    private static let account = "bw_session"
+
+    public static func saveSession(_ token: String) {
+        let data = Data(token.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+
+        var insert = query
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemAdd(insert as CFDictionary, nil)
+    }
+
+    public static func loadSession() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public static func deleteSession() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    @MainActor
+    public static func authenticateWithBiometrics(reason: String) async throws {
+        let context = LAContext()
+        var authError: NSError?
+        let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError)
+            ? .deviceOwnerAuthenticationWithBiometrics
+            : .deviceOwnerAuthentication
+
+        guard context.canEvaluatePolicy(policy, error: &authError) else {
+            // If no biometric / passcode is configured on the machine, allow proceeding cleanly
+            return
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            context.evaluatePolicy(policy, localizedReason: reason) { success, error in
+                if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: BitwardenError.touchIDFailed(error?.localizedDescription ?? "Authentication cancelled"))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Bitwarden CLI Bridge (Async, Non-Blocking, Stdin Password Piping)
+
+public enum BitwardenBridge {
+    private static let defaultSearchPaths: [String] = [
+        "/opt/homebrew/bin/bw",
+        "/usr/local/bin/bw",
+        "/usr/bin/bw",
+        NSString(string: "~/.local/bin/bw").expandingTildeInPath,
+        NSString(string: "~/.volta/bin/bw").expandingTildeInPath
+    ]
+
+    public static func resolveCLIPath(customPath: String = "") -> String? {
+        let trimmed = customPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, FileManager.default.isExecutableFile(atPath: trimmed) {
+            return trimmed
+        }
+        for path in defaultSearchPaths {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+
+    public static func status(cliPath: String, session: String?) async throws -> BitwardenCLIStatus {
+        let out = try await runBW(cliPath: cliPath, args: ["status"], session: session)
+        guard let data = out.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(BitwardenCLIStatus.self, from: data) else {
+            throw BitwardenError.commandFailed("Unexpected `bw status` output: \(out)")
+        }
+        return decoded
+    }
+
+    public static func configureServer(cliPath: String, serverURL: String) async throws {
+        let clean = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        _ = try await runBW(cliPath: cliPath, args: ["config", "server", clean], session: nil)
+    }
+
+    /// Unlocks Bitwarden CLI by piping the master password safely over stdin (never in process args).
+    public static func unlock(cliPath: String, masterPassword: String) async throws -> String {
+        let token = try await runBW(
+            cliPath: cliPath,
+            args: ["unlock", "--raw"],
+            session: nil,
+            stdinText: masterPassword + "\n"
+        )
+        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            throw BitwardenError.commandFailed("Empty session token returned by `bw unlock`.")
+        }
+        return clean
+    }
+
+    public static func lock(cliPath: String) async {
+        _ = try? await runBW(cliPath: cliPath, args: ["lock"], session: nil)
+    }
+
+    public static func sync(cliPath: String, session: String) async throws {
+        _ = try await runBW(cliPath: cliPath, args: ["sync"], session: session)
+    }
+
+    public static func listLoginItems(cliPath: String, session: String) async throws -> [BitwardenVaultItem] {
+        let out = try await runBW(cliPath: cliPath, args: ["list", "items"], session: session)
+        guard let data = out.data(using: .utf8) else {
+            throw BitwardenError.commandFailed("Invalid UTF-8 from `bw list items`")
+        }
+        let all = try JSONDecoder().decode([BitwardenVaultItem].self, from: data)
+        return all.filter { $0.type == 1 && $0.login != nil }
+    }
+
+    /// Creates a new Login item in Bitwarden Vault and syncs.
+    public static func createPasswordItem(
+        cliPath: String,
+        session: String,
+        name: String,
+        urlString: String,
+        username: String,
+        password: String
+    ) async throws -> BitwardenVaultItem {
+        let payload: [String: Any] = [
+            "type": 1,
+            "name": name.isEmpty ? (URL(string: urlString)?.host ?? "Login") : name,
+            "login": [
+                "uris": [["uri": urlString]],
+                "username": username,
+                "password": password
+            ]
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let b64 = jsonData.base64EncodedString()
+        let out = try await runBW(cliPath: cliPath, args: ["create", "item", b64], session: session)
+        try? await sync(cliPath: cliPath, session: session)
+        if let data = out.data(using: .utf8),
+           let created = try? JSONDecoder().decode(BitwardenVaultItem.self, from: data) {
+            return created
+        }
+        return BitwardenVaultItem(
+            id: UUID().uuidString,
+            type: 1,
+            name: name,
+            login: BitwardenLogin(uris: [BitwardenURI(uri: urlString)], username: username, password: password)
+        )
+    }
+
+    /// Saves a newly created WebAuthn Passkey into Bitwarden Vault (appending to an existing matching item or creating one) and syncs.
+    public static func savePasskey(
+        cliPath: String,
+        session: String,
+        credential: BitwardenFido2Credential,
+        origin: String,
+        existingItem: BitwardenVaultItem?
+    ) async throws -> BitwardenVaultItem {
+        let encoder = JSONEncoder()
+        let credData = try encoder.encode(credential)
+        guard let credDict = try JSONSerialization.jsonObject(with: credData) as? [String: Any] else {
+            throw BitwardenError.commandFailed("Failed to encode passkey credential")
+        }
+
+        if let existing = existingItem {
+            // Fetch full raw item JSON from Bitwarden so we preserve all fields (notes, custom fields, TOTP, etc.)
+            let rawOut = try await runBW(cliPath: cliPath, args: ["get", "item", existing.id], session: session)
+            guard let rawData = rawOut.data(using: .utf8),
+                  var itemObj = try JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                  var loginObj = itemObj["login"] as? [String: Any] else {
+                throw BitwardenError.commandFailed("Failed to read existing Bitwarden item \(existing.id)")
+            }
+
+            var existingCreds = (loginObj["fido2Credentials"] as? [[String: Any]]) ?? []
+            existingCreds.append(credDict)
+            loginObj["fido2Credentials"] = existingCreds
+            itemObj["login"] = loginObj
+
+            let updatedData = try JSONSerialization.data(withJSONObject: itemObj)
+            let b64 = updatedData.base64EncodedString()
+            let editedOut = try await runBW(cliPath: cliPath, args: ["edit", "item", existing.id, b64], session: session)
+            try? await sync(cliPath: cliPath, session: session)
+            if let d = editedOut.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(BitwardenVaultItem.self, from: d) {
+                return decoded
+            }
+            var copy = existing
+            var login = copy.login ?? BitwardenLogin()
+            var creds = login.fido2Credentials ?? []
+            creds.append(credential)
+            login.fido2Credentials = creds
+            copy.login = login
+            return copy
+        } else {
+            let payload: [String: Any] = [
+                "type": 1,
+                "name": credential.rpName ?? credential.rpId,
+                "login": [
+                    "uris": [["uri": origin]],
+                    "username": credential.userName ?? "",
+                    "fido2Credentials": [credDict]
+                ]
+            ]
+            let jsonData = try JSONSerialization.data(withJSONObject: payload)
+            let b64 = jsonData.base64EncodedString()
+            let createdOut = try await runBW(cliPath: cliPath, args: ["create", "item", b64], session: session)
+            try? await sync(cliPath: cliPath, session: session)
+            if let d = createdOut.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(BitwardenVaultItem.self, from: d) {
+                return decoded
+            }
+            return BitwardenVaultItem(
+                id: UUID().uuidString,
+                type: 1,
+                name: credential.rpName ?? credential.rpId,
+                login: BitwardenLogin(
+                    uris: [BitwardenURI(uri: origin)],
+                    username: credential.userName,
+                    fido2Credentials: [credential]
+                )
+            )
+        }
+    }
+
+    // MARK: - Subprocess Runner
+
+    private static func runBW(
+        cliPath: String,
+        args: [String],
+        session: String?,
+        stdinText: String? = nil
+    ) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: cliPath)
+            process.arguments = args
+
+            var env = ProcessInfo.processInfo.environment
+            // Ensure Homebrew/Node paths are available when launched as a macOS .app bundle
+            let extraPaths = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = extraPaths + (env["PATH"].map { ":" + $0 } ?? "")
+            if let session, !session.isEmpty {
+                env["BW_SESSION"] = session
+            }
+            process.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            if let stdinText {
+                let inPipe = Pipe()
+                process.standardInput = inPipe
+                try process.run()
+                if let data = stdinText.data(using: .utf8) {
+                    inPipe.fileHandleForWriting.write(data)
+                }
+                try? inPipe.fileHandleForWriting.close()
+            } else {
+                try process.run()
+            }
+
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+
+            let stdout = String(data: outData, encoding: .utf8) ?? ""
+            let stderr = String(data: errData, encoding: .utf8) ?? ""
+
+            guard process.terminationStatus == 0 else {
+                let msg = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw BitwardenError.commandFailed(msg)
+            }
+            return stdout
+        }.value
+    }
+}

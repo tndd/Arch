@@ -93,12 +93,22 @@ public struct WebViewContainer: NSViewRepresentable, Equatable {
 }
 
 /// Configures the hosting NSWindow once per window for an Arc-like ultra-thin frameless chrome
-/// with an opaque backing store (eliminating unnecessary WindowServer alpha compositing).
+/// with an opaque backing store AND installs a local NSEvent monitor for hardware mouse
+/// Back (button 3) / Forward (button 4) side buttons without touching middle-click (button 2).
 public struct WindowChromeConfigurator: NSViewRepresentable {
-    public init() {}
+    public var onNavigateBack: (() -> Void)?
+    public var onNavigateForward: (() -> Void)?
+
+    public init(
+        onNavigateBack: (() -> Void)? = nil,
+        onNavigateForward: (() -> Void)? = nil
+    ) {
+        self.onNavigateBack = onNavigateBack
+        self.onNavigateForward = onNavigateForward
+    }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onNavigateBack: onNavigateBack, onNavigateForward: onNavigateForward)
     }
 
     public func makeNSView(context: Context) -> NSView {
@@ -112,6 +122,8 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onNavigateBack = onNavigateBack
+        context.coordinator.onNavigateForward = onNavigateForward
         if let window = nsView.window {
             context.coordinator.configureIfNeeded(window: window)
         }
@@ -120,8 +132,45 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
     @MainActor
     public final class Coordinator {
         private weak var configuredWindow: NSWindow?
+        var onNavigateBack: (() -> Void)?
+        var onNavigateForward: (() -> Void)?
+        nonisolated(unsafe) private var mouseMonitor: Any?
+
+        init(onNavigateBack: (() -> Void)?, onNavigateForward: (() -> Void)?) {
+            self.onNavigateBack = onNavigateBack
+            self.onNavigateForward = onNavigateForward
+        }
+
+        deinit {
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+            }
+        }
 
         func configureIfNeeded(window: NSWindow) {
+            if mouseMonitor == nil {
+                mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
+                    guard let self, let targetWindow = self.configuredWindow else { return event }
+                    guard event.window === targetWindow || NSApp.keyWindow === targetWindow else { return event }
+                    // Button 2 = middle click (preserve for open-in-new-tab).
+                    // Button 3 = mouse Back side button, Button 4 = mouse Forward side button.
+                    if event.buttonNumber == 3 || event.buttonNumber == 4 {
+                        if event.type == .otherMouseUp {
+                            let isBack = (event.buttonNumber == 3)
+                            Task { @MainActor [weak self] in
+                                if isBack {
+                                    self?.onNavigateBack?()
+                                } else {
+                                    self?.onNavigateForward?()
+                                }
+                            }
+                        }
+                        return nil
+                    }
+                    return event
+                }
+            }
+
             guard configuredWindow !== window else { return }
             configuredWindow = window
 
