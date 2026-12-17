@@ -115,9 +115,11 @@ public struct DarkModeSettings: Codable, Equatable, Sendable {
 }
 
 public struct AppearanceSettings: Codable, Equatable, Sendable {
-    /// Sidebar tab/folder label font size in points (default 14.0pt, range 11...18).
+    public static let currentCalibrationVersion = 2
+
+    /// Sidebar tab/folder label font size in points (default 15.0pt, range 11...20).
     public var sidebarFontSize: Double
-    /// Global sidebar UI density/size multiplier (1.0 = comfortable default matching previous 120%).
+    /// Global sidebar UI density/size multiplier (1.0 = 100% calibrated to previous 120% look).
     public var uiScale: Double
     /// Number of columns in the Favorites tile grid (2, 3, or 4).
     public var favoriteColumns: Int
@@ -125,32 +127,50 @@ public struct AppearanceSettings: Codable, Equatable, Sendable {
     public var bezelThickness: Double
     /// Default web page zoom factor (1.0 = 100%, range 0.5...3.0).
     public var defaultPageZoom: Double
+    /// Tracks UI scale calibration migrations so old saved states automatically adopt the new 100% baseline.
+    public var calibrationVersion: Int
 
     public init(
-        sidebarFontSize: Double = 14.0,
+        sidebarFontSize: Double = 15.0,
         uiScale: Double = 1.0,
         favoriteColumns: Int = 2,
         bezelThickness: Double = 6.0,
-        defaultPageZoom: Double = 1.0
+        defaultPageZoom: Double = 1.0,
+        calibrationVersion: Int = AppearanceSettings.currentCalibrationVersion
     ) {
         self.sidebarFontSize = sidebarFontSize
         self.uiScale = uiScale
         self.favoriteColumns = favoriteColumns
         self.bezelThickness = bezelThickness
         self.defaultPageZoom = defaultPageZoom
+        self.calibrationVersion = calibrationVersion
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom
+        case sidebarFontSize, uiScale, favoriteColumns, bezelThickness, defaultPageZoom, calibrationVersion
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        sidebarFontSize = try c.decodeIfPresent(Double.self, forKey: .sidebarFontSize) ?? 14.0
-        uiScale = try c.decodeIfPresent(Double.self, forKey: .uiScale) ?? 1.0
-        favoriteColumns = try c.decodeIfPresent(Int.self, forKey: .favoriteColumns) ?? 2
-        bezelThickness = try c.decodeIfPresent(Double.self, forKey: .bezelThickness) ?? 6.0
-        defaultPageZoom = try c.decodeIfPresent(Double.self, forKey: .defaultPageZoom) ?? 1.0
+        let savedVersion = try c.decodeIfPresent(Int.self, forKey: .calibrationVersion) ?? 1
+        let decodedFont = try c.decodeIfPresent(Double.self, forKey: .sidebarFontSize) ?? 15.0
+        let decodedScale = try c.decodeIfPresent(Double.self, forKey: .uiScale) ?? 1.0
+
+        if savedVersion < Self.currentCalibrationVersion {
+            // Migrate legacy saved scale so the previous 120% feel becomes the new 100% baseline
+            // and adopt the new 15pt default sidebar font size.
+            let migratedScale = abs(decodedScale - 1.2) < 0.05 ? 1.0 : max(0.75, min(1.30, (decodedScale / 1.2 * 20).rounded() / 20))
+            self.uiScale = migratedScale
+            self.sidebarFontSize = decodedFont <= 14.5 ? 15.0 : decodedFont
+        } else {
+            self.uiScale = decodedScale
+            self.sidebarFontSize = decodedFont
+        }
+
+        self.favoriteColumns = try c.decodeIfPresent(Int.self, forKey: .favoriteColumns) ?? 2
+        self.bezelThickness = try c.decodeIfPresent(Double.self, forKey: .bezelThickness) ?? 6.0
+        self.defaultPageZoom = try c.decodeIfPresent(Double.self, forKey: .defaultPageZoom) ?? 1.0
+        self.calibrationVersion = Self.currentCalibrationVersion
     }
 }
 

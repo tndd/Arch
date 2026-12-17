@@ -51,7 +51,7 @@ public struct SettingsView: View {
                             get: { store.appearanceSettings.sidebarFontSize },
                             set: { val in store.updateAppearance { $0.sidebarFontSize = val } }
                         ),
-                        in: 11.0...18.0,
+                        in: 11.0...20.0,
                         step: 0.5
                     )
                 }

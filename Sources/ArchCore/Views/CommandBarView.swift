@@ -142,15 +142,15 @@ public struct CommandBarView: View {
                 }
 
             VStack(spacing: 0) {
-                // Arc-style single-row search input
-                HStack(spacing: 11) {
+                // Arc-style generous single-row search input
+                HStack(spacing: 13) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 16.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
                     TextField(placeholderText, text: $query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 15, weight: .regular))
+                        .font(.system(size: 17.5, weight: .regular))
                         .focused($isInputFocused)
                         .onSubmit {
                             executeSelected()
@@ -164,23 +164,23 @@ public struct CommandBarView: View {
                             query = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.system(size: 14.5))
                                 .foregroundStyle(.tertiary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
 
                 if !suggestions.isEmpty {
                     Divider()
                         .opacity(0.45)
 
-                    VStack(spacing: 3) {
+                    VStack(spacing: 4) {
                         ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
                             suggestionRow(suggestion, isSelected: index == selectedIndex)
-                                .contentShape(RoundedRectangle(cornerRadius: 8))
+                                .contentShape(RoundedRectangle(cornerRadius: 10))
                                 .onTapGesture {
                                     selectedIndex = index
                                     executeSelected()
@@ -192,22 +192,23 @@ public struct CommandBarView: View {
                                 }
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
                 }
             }
-            .frame(width: 560)
+            .frame(maxWidth: 700)
             .background(
                 Color(.sRGB, red: 0.11, green: 0.11, blue: 0.13, opacity: 0.96),
-                in: RoundedRectangle(cornerRadius: 12)
+                in: RoundedRectangle(cornerRadius: 14)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(.white.opacity(0.12), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(.white.opacity(0.14), lineWidth: 1)
             )
-            .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
+            .shadow(color: .black.opacity(0.45), radius: 34, y: 16)
             .environment(\.colorScheme, .dark)
-            .padding(.top, 148)
+            .padding(.horizontal, 40)
+            .padding(.top, 165)
         }
         .onAppear {
             if store.commandBarMode == .editCurrentURL {
@@ -240,36 +241,36 @@ public struct CommandBarView: View {
 
     @ViewBuilder
     private func suggestionRow(_ suggestion: CommandSuggestion, isSelected: Bool) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             switch suggestion {
             case .openURL(_, let displayURL):
                 Image(systemName: "globe")
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 15.5))
                     .foregroundStyle(isSelected ? .white : .secondary)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 24, height: 24)
 
                 Text(displayURL)
-                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
 
                 trailingPill(label: store.commandBarMode == .editCurrentURL ? "Go to URL" : "Open URL", isSelected: isSelected)
 
             case .searchWeb(let text):
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13))
+                    .font(.system(size: 15))
                     .foregroundStyle(isSelected ? .white : .secondary)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 24, height: 24)
 
                 Text(text)
-                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.92))
                     .lineLimit(1)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
 
                 trailingPill(label: "Search Google", isSelected: isSelected)
 
@@ -277,56 +278,56 @@ public struct CommandBarView: View {
                 FaviconView(
                     host: URLResolver.host(for: tab.url),
                     fallbackText: tab.displayTitle,
-                    size: 16,
+                    size: 18,
                     isDarkBackground: true
                 )
-                .frame(width: 20, height: 20)
+                .frame(width: 24, height: 24)
 
                 Text(tab.displayTitle)
-                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
 
                 trailingPill(label: "Switch to Tab", isSelected: isSelected)
 
             case .action(_, let title, let icon, _):
                 Image(systemName: icon)
-                    .font(.system(size: 13))
+                    .font(.system(size: 15))
                     .foregroundStyle(isSelected ? .white : .secondary)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 24, height: 24)
 
                 Text(title)
-                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.9))
+                    .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.92))
                     .lineLimit(1)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 10)
                 .fill(isSelected ? Self.arcSelectionBlue : .clear)
         )
     }
 
     private func trailingPill(label: String, isSelected: Bool) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? .white.opacity(0.95) : .secondary.opacity(0.8))
+                .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(isSelected ? .white.opacity(0.95) : .secondary.opacity(0.75))
 
             Image(systemName: "arrow.right")
-                .font(.system(size: 10.5, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(isSelected ? Self.arcSelectionBlue : .secondary)
-                .frame(width: 20, height: 20)
+                .frame(width: 24, height: 24)
                 .background(
                     isSelected ? Color.white : Color.white.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 5)
+                    in: RoundedRectangle(cornerRadius: 6)
                 )
         }
     }

@@ -219,6 +219,14 @@ struct ArchCheck {
         }()
         check("FaviconImageProcessor cleanly tints transparent dark monochrome icon to white", faviconOK)
 
+        // 8. Legacy AppearanceSettings (120% scale) migrates cleanly to new 100% baseline + 15pt font
+        let legacyJSON = #"{"sidebarFontSize":14.0,"uiScale":1.2,"favoriteColumns":2,"bezelThickness":6.0}"#
+        let migratedAppearance = try? JSONDecoder().decode(AppearanceSettings.self, from: Data(legacyJSON.utf8))
+        check(
+            "AppearanceSettings migrates legacy 120% scale to new 100% baseline and 15pt default",
+            migratedAppearance?.uiScale == 1.0 && migratedAppearance?.sidebarFontSize == 15.0
+        )
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)
