@@ -394,8 +394,19 @@ public struct SidebarView: View {
         let isAdBlockActive = store.adBlockSettings.isActive(forHost: store.activeHost)
         let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
         let blockedCount = activeRuntime?.blockedCount ?? 0
+        let translationStatus = store.activeTabTranslationStatus
+        let isTranslated: Bool = {
+            if case .translated = translationStatus { return true }
+            return false
+        }()
+        let isTranslating: Bool = {
+            switch translationStatus {
+            case .extracting, .translating: return true
+            default: return false
+            }
+        }()
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             Text(store.activeHost ?? (store.activeURLString.isEmpty ? "Search or enter URL..." : store.activeURLString))
                 .font(.system(size: max(11, fontSize - 0.5), weight: .regular))
                 .lineLimit(1)
@@ -406,6 +417,40 @@ public struct SidebarView: View {
                 .onTapGesture {
                     store.presentCommandBar(mode: .editCurrentURL)
                 }
+
+            // Arc-style contextual Translate icon (appears when foreign language is detected or translated)
+            if store.shouldShowURLBarTranslateIcon {
+                Button {
+                    store.isTranslationPopoverPresented.toggle()
+                } label: {
+                    Group {
+                        if isTranslating {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "translate")
+                                .font(.system(size: 11 * uiScale, weight: .medium))
+                                .foregroundStyle(
+                                    isTranslated
+                                        ? Color.accentColor
+                                        : (store.isTranslationPopoverPresented ? primaryText : secondaryText)
+                                )
+                        }
+                    }
+                    .frame(width: 22, height: 20)
+                    .background(
+                        (store.isTranslationPopoverPresented || isTranslated) ? activeSurfaceFill : .clear,
+                        in: RoundedRectangle(cornerRadius: 5)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isTranslated ? "Translated — click for options (⌘⇧T)" : "Translate this page (⌘⇧T)")
+                .popover(isPresented: $store.isTranslationPopoverPresented, arrowEdge: .bottom) {
+                    TranslationPopoverView(store: store)
+                }
+                .transition(.scale.combined(with: .opacity))
+            }
 
             if !store.activeURLString.isEmpty {
                 Button {
@@ -456,6 +501,7 @@ public struct SidebarView: View {
         .padding(.trailing, 6)
         .padding(.vertical, 6.5 * uiScale)
         .background(surfaceFill, in: RoundedRectangle(cornerRadius: 8))
+        .animation(.easeInOut(duration: 0.16), value: store.shouldShowURLBarTranslateIcon)
     }
 
     // MARK: - Favorites Grid (Live Spring Reordering — Lifts Original Tile)

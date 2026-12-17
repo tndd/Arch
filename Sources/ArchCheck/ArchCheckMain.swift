@@ -252,6 +252,16 @@ struct ArchCheck {
             enDetected == "en" && jaDetected == "ja" && patchJS.contains("こんにちは")
         )
 
+        var trSettings = TranslationSettings(targetLanguage: "ja", behavior: .prompt)
+        trSettings.setRule(.alwaysTranslate, forHost: "news.ycombinator.com")
+        trSettings.setRule(.neverTranslate, forHost: "github.com")
+        check(
+            "TranslationSettings enforces per-site Always/Never overrides over default behavior",
+            trSettings.effectiveBehavior(forHost: "news.ycombinator.com") == .autoTranslate
+                && trSettings.effectiveBehavior(forHost: "github.com") == .off
+                && trSettings.effectiveBehavior(forHost: "example.com") == .prompt
+        )
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

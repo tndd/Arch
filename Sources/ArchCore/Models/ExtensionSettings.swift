@@ -114,6 +114,91 @@ public struct DarkModeSettings: Codable, Equatable, Sendable {
     }
 }
 
+public enum TranslationBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
+    case prompt = "Ask"
+    case iconOnly = "Icon Only"
+    case autoTranslate = "Auto-Translate"
+    case off = "Off"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .prompt: return "Ask with Popover"
+        case .iconOnly: return "Show Icon Only"
+        case .autoTranslate: return "Auto-Translate by Default"
+        case .off: return "Off"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .prompt: return "Show the translate icon in the URL bar and ask when opening foreign-language pages."
+        case .iconOnly: return "Quietly show the translate icon in the URL bar without auto-opening the popover."
+        case .autoTranslate: return "Automatically translate foreign-language pages on-device after loading."
+        case .off: return "Disable automatic language detection (manual ⌘⇧T still works)."
+        }
+    }
+}
+
+public enum SiteTranslationRule: Equatable, Sendable {
+    case inheritDefault
+    case alwaysTranslate
+    case neverTranslate
+}
+
+public struct TranslationSettings: Codable, Equatable, Sendable {
+    public var targetLanguage: String
+    public var behavior: TranslationBehavior
+    public var alwaysTranslateDomains: Set<String>
+    public var neverTranslateDomains: Set<String>
+
+    public init(
+        targetLanguage: String = "ja",
+        behavior: TranslationBehavior = .prompt,
+        alwaysTranslateDomains: Set<String> = [],
+        neverTranslateDomains: Set<String> = []
+    ) {
+        self.targetLanguage = targetLanguage
+        self.behavior = behavior
+        self.alwaysTranslateDomains = alwaysTranslateDomains
+        self.neverTranslateDomains = neverTranslateDomains
+    }
+
+    public func rule(forHost rawHost: String?) -> SiteTranslationRule {
+        guard let host = rawHost?.lowercased(), !host.isEmpty else { return .inheritDefault }
+        if alwaysTranslateDomains.contains(host) { return .alwaysTranslate }
+        if neverTranslateDomains.contains(host) { return .neverTranslate }
+        return .inheritDefault
+    }
+
+    public mutating func setRule(_ rule: SiteTranslationRule, forHost rawHost: String) {
+        let host = rawHost.lowercased()
+        guard !host.isEmpty else { return }
+        alwaysTranslateDomains.remove(host)
+        neverTranslateDomains.remove(host)
+        switch rule {
+        case .inheritDefault:
+            break
+        case .alwaysTranslate:
+            alwaysTranslateDomains.insert(host)
+        case .neverTranslate:
+            neverTranslateDomains.insert(host)
+        }
+    }
+
+    public func effectiveBehavior(forHost host: String?) -> TranslationBehavior {
+        switch rule(forHost: host) {
+        case .alwaysTranslate:
+            return .autoTranslate
+        case .neverTranslate:
+            return .off
+        case .inheritDefault:
+            return behavior
+        }
+    }
+}
+
 public struct AppearanceSettings: Codable, Equatable, Sendable {
     public static let currentCalibrationVersion = 2
 

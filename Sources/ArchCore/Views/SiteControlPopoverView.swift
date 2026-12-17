@@ -254,8 +254,8 @@ public struct SiteControlPopoverView: View {
                 Text("Local Translate")
                     .font(.system(size: 12.5, weight: .medium))
                 Picker("", selection: Binding(
-                    get: { store.appearanceSettings.translationTargetLanguage },
-                    set: { code in store.updateAppearance { $0.translationTargetLanguage = code } }
+                    get: { store.translationSettings.targetLanguage },
+                    set: { code in store.updateTranslationSettings { $0.targetLanguage = code } }
                 )) {
                     ForEach(TranslationLanguageOption.supportedTargets) { lang in
                         Text(lang.displayName).tag(lang.code)

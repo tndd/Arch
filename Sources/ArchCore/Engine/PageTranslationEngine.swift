@@ -45,6 +45,30 @@ public enum PageTranslationStatus: Equatable, Sendable {
 }
 
 public enum PageTranslationEngine {
+    /// Lightweight JS snippet to sample visible text on page load for fast on-device language detection.
+    public static let sampleTextForDetectionJS: String = """
+    (function() {
+        const root = document.body;
+        if (!root) return '';
+        const text = (document.title ? document.title + '\\n' : '') + (root.innerText || '');
+        return text.trim().slice(0, 1200);
+    })();
+    """
+
+    /// On-device language detection from a raw text sample.
+    public static func detectLanguageCode(fromText sample: String) -> String? {
+        let trimmed = sample.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 24 else { return nil }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(trimmed)
+        guard let dominant = recognizer.dominantLanguage else { return nil }
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
+        if let confidence = hypotheses[dominant], confidence < 0.45 {
+            return nil
+        }
+        return normalizeLanguageCode(dominant.rawValue)
+    }
+
     /// Extracts visible leaf text nodes from the page DOM while skipping code, scripts, styles, and inputs.
     /// Stores original text references in `window.__archTranslationNodes` so `restoreOriginalJS` can revert instantly.
     public static let extractSegmentsJS: String = """

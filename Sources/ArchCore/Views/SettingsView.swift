@@ -14,6 +14,11 @@ public struct SettingsView: View {
                     Label("Appearance", systemImage: "paintbrush")
                 }
 
+            translationTab
+                .tabItem {
+                    Label("Translation", systemImage: "translate")
+                }
+
             ScrollView {
                 AdBlockPopoverView(store: store)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -32,7 +37,7 @@ public struct SettingsView: View {
                 Label("Dark Mode", systemImage: "moon.fill")
             }
         }
-        .frame(width: 460, height: 420)
+        .frame(width: 480, height: 430)
     }
 
     private var appearanceTab: some View {
@@ -126,15 +131,6 @@ public struct SettingsView: View {
                     get: { store.appearanceSettings.useOverlayScrollbars },
                     set: { enabled in store.updateAppearance { $0.useOverlayScrollbars = enabled } }
                 ))
-
-                Picker("Translate To (On-Device)", selection: Binding(
-                    get: { store.appearanceSettings.translationTargetLanguage },
-                    set: { code in store.updateAppearance { $0.translationTargetLanguage = code } }
-                )) {
-                    ForEach(TranslationLanguageOption.supportedTargets) { lang in
-                        Text(lang.displayName).tag(lang.code)
-                    }
-                }
             }
 
             Section {
@@ -142,6 +138,78 @@ public struct SettingsView: View {
                     Spacer()
                     Button("Reset to Defaults") {
                         store.resetAppearanceToDefaults()
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.vertical, 4)
+    }
+
+    private var translationTab: some View {
+        Form {
+            Section("On-Device Translation") {
+                Picker("Default Target Language", selection: Binding(
+                    get: { store.translationSettings.targetLanguage },
+                    set: { code in store.updateTranslationSettings { $0.targetLanguage = code } }
+                )) {
+                    ForEach(TranslationLanguageOption.supportedTargets) { lang in
+                        Text(lang.displayName).tag(lang.code)
+                    }
+                }
+
+                Picker("When Visiting Foreign Pages", selection: Binding(
+                    get: { store.translationSettings.behavior },
+                    set: { mode in store.updateTranslationSettings { $0.behavior = mode } }
+                )) {
+                    ForEach(TranslationBehavior.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+
+                Text(store.translationSettings.behavior.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Always Auto-Translate Sites") {
+                let domains = Array(store.translationSettings.alwaysTranslateDomains).sorted()
+                if domains.isEmpty {
+                    Text("No sites configured yet. Use the gear icon in the translate popover on any site.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(domains, id: \.self) { domain in
+                        HStack {
+                            Text(domain)
+                            Spacer()
+                            Button("Remove") {
+                                store.setSiteTranslationRule(.inheritDefault, forHost: domain)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+
+            Section("Never Translate Sites") {
+                let domains = Array(store.translationSettings.neverTranslateDomains).sorted()
+                if domains.isEmpty {
+                    Text("No excluded sites.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(domains, id: \.self) { domain in
+                        HStack {
+                            Text(domain)
+                            Spacer()
+                            Button("Remove") {
+                                store.setSiteTranslationRule(.inheritDefault, forHost: domain)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                        }
                     }
                 }
             }

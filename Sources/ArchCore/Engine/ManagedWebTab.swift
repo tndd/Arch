@@ -41,6 +41,7 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     public var onMetadataChanged: ((UUID, String?, String?) -> Void)?
     public var onOpenNewTab: ((URL, UUID) -> Void)?
+    public var onDidFinishLoad: ((UUID, URL?) -> Void)?
 
     private var observations: [NSKeyValueObservation] = []
 
@@ -305,6 +306,10 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         runtime.blockedCount = 0
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onDidFinishLoad?(tabID, webView.url)
     }
 
     public func webView(

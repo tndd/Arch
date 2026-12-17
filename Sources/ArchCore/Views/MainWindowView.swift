@@ -55,10 +55,6 @@ public struct MainWindowView: View {
                             drmNoticeBanner(for: drm)
                         }
 
-                        if store.activeTabTranslationStatus != .idle {
-                            translationBanner(for: store.activeTabTranslationStatus)
-                        }
-
                         if let managed = store.activeManagedTab {
                             WebViewContainer(managedTab: managed)
                         } else {
@@ -164,72 +160,6 @@ public struct MainWindowView: View {
         .animation(.easeInOut(duration: 0.18), value: store.isHistoryDrawerPresented)
         .animation(.easeInOut(duration: 0.16), value: store.isCommandBarPresented)
         .animation(.easeInOut(duration: 0.18), value: store.toastMessage)
-    }
-
-    private func translationBanner(for status: PageTranslationStatus) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "translate")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.blue)
-
-            switch status {
-            case .idle:
-                EmptyView()
-            case .extracting:
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Analyzing page text for local translation…")
-                    .font(.system(size: 11.5))
-            case .translating(let completed, let total, let src, let dst):
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Translating on-device (\(src.uppercased()) → \(dst.uppercased())) \(completed)/\(total)…")
-                    .font(.system(size: 11.5))
-                    .monospacedDigit()
-            case .translated(let src, let dst, _):
-                Text("Translated on-device: \(PageTranslationEngine.languageDisplayName(for: src)) → \(PageTranslationEngine.languageDisplayName(for: dst))")
-                    .font(.system(size: 11.5))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            case .failed(let message):
-                Text("Translation failed: \(message)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-
-            Spacer(minLength: 6)
-
-            if case .translated = status {
-                Button("Show Original") {
-                    store.restoreOriginalActiveTab()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-            }
-
-            if case .failed = status {
-                Button("Retry") {
-                    store.requestPageTranslation()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-
-            Button {
-                store.dismissTranslationBannerForActiveTab()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Hide Banner")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.regularMaterial)
     }
 
     private func drmNoticeBanner(for match: DRMServiceMatch) -> some View {

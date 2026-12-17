@@ -12,6 +12,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     public var adBlockSettings: AdBlockSettings
     public var darkModeSettings: DarkModeSettings
     public var appearanceSettings: AppearanceSettings
+    public var translationSettings: TranslationSettings
     public var siteZoomLevels: [String: Double]
 
     public init(
@@ -22,6 +23,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         adBlockSettings: AdBlockSettings,
         darkModeSettings: DarkModeSettings,
         appearanceSettings: AppearanceSettings = AppearanceSettings(),
+        translationSettings: TranslationSettings = TranslationSettings(),
         siteZoomLevels: [String: Double] = [:]
     ) {
         self.spaces = spaces
@@ -31,11 +33,12 @@ public struct PersistedBrowserState: Codable, Sendable {
         self.adBlockSettings = adBlockSettings
         self.darkModeSettings = darkModeSettings
         self.appearanceSettings = appearanceSettings
+        self.translationSettings = translationSettings
         self.siteZoomLevels = siteZoomLevels
     }
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, siteZoomLevels
+        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, siteZoomLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,7 +49,10 @@ public struct PersistedBrowserState: Codable, Sendable {
         sidebarWidth = try c.decodeIfPresent(Double.self, forKey: .sidebarWidth) ?? 224
         adBlockSettings = try c.decodeIfPresent(AdBlockSettings.self, forKey: .adBlockSettings) ?? AdBlockSettings()
         darkModeSettings = try c.decodeIfPresent(DarkModeSettings.self, forKey: .darkModeSettings) ?? DarkModeSettings()
-        appearanceSettings = try c.decodeIfPresent(AppearanceSettings.self, forKey: .appearanceSettings) ?? AppearanceSettings()
+        let decodedAppearance = try c.decodeIfPresent(AppearanceSettings.self, forKey: .appearanceSettings) ?? AppearanceSettings()
+        appearanceSettings = decodedAppearance
+        translationSettings = try c.decodeIfPresent(TranslationSettings.self, forKey: .translationSettings)
+            ?? TranslationSettings(targetLanguage: decodedAppearance.translationTargetLanguage)
         siteZoomLevels = try c.decodeIfPresent([String: Double].self, forKey: .siteZoomLevels) ?? [:]
     }
 }
@@ -80,6 +86,7 @@ public final class BrowserStore {
     public var adBlockSettings: AdBlockSettings
     public var darkModeSettings: DarkModeSettings
     public var appearanceSettings: AppearanceSettings
+    public var translationSettings: TranslationSettings
     public var siteZoomLevels: [String: Double]
     public var compiledRuleCount: Int = 0
     public var toastMessage: String?
@@ -91,6 +98,9 @@ public final class BrowserStore {
     /// On-device Apple Translation framework state
     public var translationConfiguration: TranslationSession.Configuration?
     public var tabTranslationStates: [UUID: PageTranslationStatus] = [:]
+    public var tabDetectedLanguages: [UUID: String] = [:]
+    public var isTranslationPopoverPresented: Bool = false
+    public var dismissedPromptDomains: Set<String> = []
 
     private struct PendingTranslationJob {
         let tabID: UUID
@@ -135,6 +145,7 @@ public final class BrowserStore {
             self.adBlockSettings = initialAdBlock
             self.darkModeSettings = loaded.darkModeSettings
             self.appearanceSettings = loaded.appearanceSettings
+            self.translationSettings = loaded.translationSettings
             self.siteZoomLevels = loaded.siteZoomLevels
         } else {
             let defaults = Self.makeDefaultSpaces()
@@ -146,6 +157,7 @@ public final class BrowserStore {
             self.adBlockSettings = initialAdBlock
             self.darkModeSettings = DarkModeSettings()
             self.appearanceSettings = AppearanceSettings()
+            self.translationSettings = TranslationSettings()
             self.siteZoomLevels = [:]
         }
 
@@ -238,6 +250,9 @@ public final class BrowserStore {
         managed.onOpenNewTab = { [weak self] url, spaceID in
             self?.openTab(url: url, inSpaceID: spaceID, activate: true)
         }
+        managed.onDidFinishLoad = { [weak self] tabID, url in
+            self?.handleTabDidFinishLoad(tabID: tabID, url: url)
+        }
 
         managedTabs[tab.id] = managed
         loadedTabIDs.insert(tab.id)
@@ -278,10 +293,11 @@ public final class BrowserStore {
             scheduleSave()
         }
         if let urlString, !urlString.isEmpty {
-            // Clear stale translation banner when tab navigates to another URL
+            // Clear stale translation state when tab navigates to another URL
             if case .translated = tabTranslationStates[tabID] {
                 tabTranslationStates[tabID] = .idle
             }
+            tabDetectedLanguages.removeValue(forKey: tabID)
         }
 
         if let finalURL = updatedURL, !finalURL.isEmpty {
@@ -1042,23 +1058,132 @@ public final class BrowserStore {
         return tabTranslationStates[tabID] ?? .idle
     }
 
-    public func toggleOrTranslateActiveTab(targetLanguageCode: String? = nil) {
-        guard let tab = activeTab else { return }
-        if case .translated = tabTranslationStates[tab.id] {
-            if targetLanguageCode == nil {
-                restoreOriginalActiveTab()
-                return
-            }
-        }
-        requestPageTranslation(targetLanguageCode: targetLanguageCode ?? appearanceSettings.translationTargetLanguage)
+    public var activeTabDetectedLanguage: String? {
+        guard let tabID = activeTab?.id else { return nil }
+        return tabDetectedLanguages[tabID]
     }
 
-    public func requestPageTranslation(targetLanguageCode: String? = nil) {
-        guard let tab = activeTab,
-              let managed = activeManagedTab else { return }
+    /// Shows the translate button in the URL bar when a foreign language is detected or translation is active/done.
+    public var shouldShowURLBarTranslateIcon: Bool {
+        guard activeTab != nil else { return false }
+        if activeTabTranslationStatus != .idle {
+            return true
+        }
+        guard let detected = activeTabDetectedLanguage else { return false }
+        let target = PageTranslationEngine.normalizeLanguageCode(translationSettings.targetLanguage)
+        return detected.lowercased() != target.lowercased()
+    }
 
-        let targetCode = targetLanguageCode ?? appearanceSettings.translationTargetLanguage
-        let tabID = tab.id
+    public func updateTranslationSettings(_ mutate: (inout TranslationSettings) -> Void) {
+        mutate(&translationSettings)
+        appearanceSettings.translationTargetLanguage = translationSettings.targetLanguage
+        scheduleSave()
+    }
+
+    public func setSiteTranslationRule(_ rule: SiteTranslationRule, forHost rawHost: String?) {
+        guard let host = rawHost?.lowercased(), !host.isEmpty else { return }
+        updateTranslationSettings { $0.setRule(rule, forHost: host) }
+        switch rule {
+        case .alwaysTranslate:
+            dismissedPromptDomains.remove(host)
+            showToast("Always translate \(host)")
+            if activeHost == host {
+                requestPageTranslation()
+            }
+        case .neverTranslate:
+            isTranslationPopoverPresented = false
+            if let tabID = activeTab?.id {
+                tabDetectedLanguages.removeValue(forKey: tabID)
+            }
+            showToast("Never translate \(host)")
+        case .inheritDefault:
+            showToast("Using default translation rule for \(host)")
+        }
+    }
+
+    public func cancelTranslationPrompt() {
+        isTranslationPopoverPresented = false
+        if let host = activeHost {
+            dismissedPromptDomains.insert(host)
+        }
+    }
+
+    private func handleTabDidFinishLoad(tabID: UUID, url: URL?) {
+        let host = URLResolver.host(for: url)
+        let effective = translationSettings.effectiveBehavior(forHost: host)
+        guard effective != .off else {
+            tabDetectedLanguages.removeValue(forKey: tabID)
+            return
+        }
+        guard let managed = managedTabs[tabID] else { return }
+
+        Task { @MainActor [weak self] in
+            // Wait briefly for SPA hydration before sampling text
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, let liveManaged = self.managedTabs[tabID] else { return }
+            guard let raw = try? await liveManaged.webView.evaluateJavaScript(PageTranslationEngine.sampleTextForDetectionJS),
+                  let sample = raw as? String,
+                  let detected = PageTranslationEngine.detectLanguageCode(fromText: sample) else {
+                self.tabDetectedLanguages.removeValue(forKey: tabID)
+                return
+            }
+
+            let target = PageTranslationEngine.normalizeLanguageCode(self.translationSettings.targetLanguage)
+            if detected.lowercased() == target.lowercased() {
+                self.tabDetectedLanguages.removeValue(forKey: tabID)
+                return
+            }
+
+            self.tabDetectedLanguages[tabID] = detected
+
+            let currentHost = URLResolver.host(for: liveManaged.webView.url ?? url)
+            let behavior = self.translationSettings.effectiveBehavior(forHost: currentHost)
+            switch behavior {
+            case .autoTranslate:
+                if self.tabTranslationStates[tabID] == nil || self.tabTranslationStates[tabID] == .idle {
+                    self.requestPageTranslation(
+                        forTabID: tabID,
+                        sourceLanguageCode: detected,
+                        targetLanguageCode: target
+                    )
+                }
+            case .prompt:
+                if self.activeTab?.id == tabID,
+                   let currentHost,
+                   !self.dismissedPromptDomains.contains(currentHost),
+                   !self.isCommandBarPresented {
+                    self.isTranslationPopoverPresented = true
+                }
+            case .iconOnly, .off:
+                break
+            }
+        }
+    }
+
+    public func toggleOrTranslateActiveTab(sourceLanguageCode: String? = nil, targetLanguageCode: String? = nil) {
+        guard let tab = activeTab else { return }
+        if case .translated = tabTranslationStates[tab.id],
+           sourceLanguageCode == nil,
+           targetLanguageCode == nil {
+            restoreOriginalActiveTab()
+            return
+        }
+        requestPageTranslation(
+            forTabID: tab.id,
+            sourceLanguageCode: sourceLanguageCode,
+            targetLanguageCode: targetLanguageCode ?? translationSettings.targetLanguage
+        )
+    }
+
+    public func requestPageTranslation(
+        forTabID explicitTabID: UUID? = nil,
+        sourceLanguageCode: String? = nil,
+        targetLanguageCode: String? = nil
+    ) {
+        guard let tabID = explicitTabID ?? activeTab?.id,
+              let managed = managedTabs[tabID] ?? activeManagedTab else { return }
+
+        let targetCode = targetLanguageCode ?? translationSettings.targetLanguage
         tabTranslationStates[tabID] = .extracting
 
         Task { @MainActor [weak self] in
@@ -1074,8 +1199,12 @@ public final class BrowserStore {
                     return
                 }
 
-                let detectedSource = PageTranslationEngine.detectLanguageCode(from: segments)
+                let detectedSource = sourceLanguageCode
+                    .map { PageTranslationEngine.normalizeLanguageCode($0) }
+                    ?? PageTranslationEngine.detectLanguageCode(from: segments)
                 let normalizedTarget = PageTranslationEngine.normalizeLanguageCode(targetCode)
+
+                self.tabDetectedLanguages[tabID] = detectedSource
 
                 if detectedSource.lowercased() == normalizedTarget.lowercased() {
                     self.tabTranslationStates[tabID] = .idle
@@ -1291,6 +1420,7 @@ public final class BrowserStore {
             adBlockSettings: adBlockSettings,
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,
+            translationSettings: translationSettings,
             siteZoomLevels: siteZoomLevels
         )
         let url = stateFileURL
@@ -1310,6 +1440,7 @@ public final class BrowserStore {
             adBlockSettings: adBlockSettings,
             darkModeSettings: darkModeSettings,
             appearanceSettings: appearanceSettings,
+            translationSettings: translationSettings,
             siteZoomLevels: siteZoomLevels
         )
         Self.saveState(snapshot, to: stateFileURL)
