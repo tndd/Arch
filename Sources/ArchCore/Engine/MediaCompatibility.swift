@@ -51,8 +51,22 @@ public enum MediaCompatibility {
         return nil
     }
 
-    public static let safariCompatibleUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    /// Matches the local macOS Safari version dynamically so sites like YouTube see an authentic
+    /// Safari User-Agent rather than an outdated hardcoded version string.
+    public static let safariVersionString: String = {
+        if let plistURL = URL(string: "file:///Applications/Safari.app/Contents/Info.plist"),
+           let data = try? Data(contentsOf: plistURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let shortVer = dict["CFBundleShortVersionString"] as? String,
+           !shortVer.isEmpty {
+            return shortVer
+        }
+        return "18.3"
+    }()
+
+    public static var safariCompatibleUserAgent: String {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(safariVersionString) Safari/605.1.15"
+    }
 
     @MainActor
     public static func openInSafari(_ url: URL) -> Bool {

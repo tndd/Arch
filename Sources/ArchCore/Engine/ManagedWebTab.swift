@@ -52,7 +52,8 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         adBlockSettings: AdBlockSettings,
         compiledAdBlock: CompiledAdBlockRules,
         darkModeSettings: DarkModeSettings,
-        useOverlayScrollbars: Bool = true
+        useOverlayScrollbars: Bool = true,
+        experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings()
     ) {
         self.tabID = tab.id
         self.spaceID = space.id
@@ -60,12 +61,13 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: space.profileID)
-        config.applicationNameForUserAgent = "Version/18.3 Safari/605.1.15"
+        config.applicationNameForUserAgent = "Version/\(MediaCompatibility.safariVersionString) Safari/605.1.15"
         config.preferences.isElementFullscreenEnabled = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        WebKitSPI.applyConfiguration(config, settings: experimentalSettings)
 
         let controller = WKUserContentController()
         if let contentRuleList {
@@ -78,7 +80,9 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.webView.allowsBackForwardNavigationGestures = true
         self.webView.allowsMagnification = true
         self.webView.isInspectable = true
-        self.webView.setValue(false, forKey: "drawsBackground")
+        // Keep WKWebView opaque (drawsBackground = true) so WindowServer can occlusion-cull
+        // behind the web viewport instead of alpha-blending the entire screen every frame.
+        self.webView.underPageBackgroundColor = .windowBackgroundColor
 
         super.init()
 
@@ -266,6 +270,20 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 continuation.resume(returning: state == .playing)
             }
         }
+    }
+
+    /// Delegates experimental WebKit SPI preference updates to the isolated `WebKitSPI` module.
+    public func applyExperimentalSettings(_ settings: ExperimentalEngineSettings) {
+        WebKitSPI.applyLivePreferences(to: webView, settings: settings)
+    }
+
+    /// Delegates background animation freeze & optional deep page suspend to `WebKitSPI`.
+    public func setBackgroundPowerState(_ isBackground: Bool, settings: ExperimentalEngineSettings) {
+        WebKitSPI.setBackgroundState(isBackground: isBackground, for: webView, settings: settings)
+    }
+
+    public func spiDiagnostics() -> WebKitTabDiagnostics {
+        WebKitSPI.inspectTab(webView)
     }
 
     private func setupObservations() {

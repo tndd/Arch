@@ -15,6 +15,7 @@ public struct PersistedBrowserState: Codable, Sendable {
     public var appearanceSettings: AppearanceSettings
     public var translationSettings: TranslationSettings
     public var powerSettings: PowerSettings
+    public var experimentalSettings: ExperimentalEngineSettings
     public var siteZoomLevels: [String: Double]
 
     public init(
@@ -27,6 +28,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         appearanceSettings: AppearanceSettings = AppearanceSettings(),
         translationSettings: TranslationSettings = TranslationSettings(),
         powerSettings: PowerSettings = PowerSettings(),
+        experimentalSettings: ExperimentalEngineSettings = ExperimentalEngineSettings(),
         siteZoomLevels: [String: Double] = [:]
     ) {
         self.spaces = spaces
@@ -38,11 +40,12 @@ public struct PersistedBrowserState: Codable, Sendable {
         self.appearanceSettings = appearanceSettings
         self.translationSettings = translationSettings
         self.powerSettings = powerSettings
+        self.experimentalSettings = experimentalSettings
         self.siteZoomLevels = siteZoomLevels
     }
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, powerSettings, siteZoomLevels
+        case spaces, activeSpaceID, isSidebarVisible, sidebarWidth, adBlockSettings, darkModeSettings, appearanceSettings, translationSettings, powerSettings, experimentalSettings, siteZoomLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +61,7 @@ public struct PersistedBrowserState: Codable, Sendable {
         translationSettings = try c.decodeIfPresent(TranslationSettings.self, forKey: .translationSettings)
             ?? TranslationSettings(targetLanguage: decodedAppearance.translationTargetLanguage)
         powerSettings = try c.decodeIfPresent(PowerSettings.self, forKey: .powerSettings) ?? PowerSettings()
+        experimentalSettings = try c.decodeIfPresent(ExperimentalEngineSettings.self, forKey: .experimentalSettings) ?? ExperimentalEngineSettings()
         siteZoomLevels = try c.decodeIfPresent([String: Double].self, forKey: .siteZoomLevels) ?? [:]
     }
 }
@@ -102,6 +106,8 @@ public final class BrowserStore {
     public var appearanceSettings: AppearanceSettings
     public var translationSettings: TranslationSettings
     public var powerSettings: PowerSettings
+    public var experimentalSettings: ExperimentalEngineSettings
+    public var spiSafeModeRevision: Int = 0
     public var siteZoomLevels: [String: Double]
     public var compiledRuleCount: Int = 0
     public var toastMessage: String?
@@ -150,6 +156,11 @@ public final class BrowserStore {
         self.historyFileURL = resolvedURL.deletingLastPathComponent().appendingPathComponent("history.json")
         self.history = Self.loadHistory(from: self.historyFileURL)
 
+        if enableWebKitCompilation {
+            // Engage crash-loop safe-mode check before any WKWebView or Private SPI runs
+            WebKitSPI.beginLaunchGuard(nearStateFile: resolvedURL)
+        }
+
         let initialAdBlock: AdBlockSettings
         if let loaded = Self.loadState(from: resolvedURL), !loaded.spaces.isEmpty {
             self.spaces = loaded.spaces
@@ -162,6 +173,7 @@ public final class BrowserStore {
             self.appearanceSettings = loaded.appearanceSettings
             self.translationSettings = loaded.translationSettings
             self.powerSettings = loaded.powerSettings
+            self.experimentalSettings = loaded.experimentalSettings
             self.siteZoomLevels = loaded.siteZoomLevels
         } else {
             let defaults = Self.makeDefaultSpaces()
@@ -175,6 +187,7 @@ public final class BrowserStore {
             self.appearanceSettings = AppearanceSettings()
             self.translationSettings = TranslationSettings()
             self.powerSettings = PowerSettings()
+            self.experimentalSettings = ExperimentalEngineSettings()
             self.siteZoomLevels = [:]
         }
 
@@ -270,7 +283,8 @@ public final class BrowserStore {
             adBlockSettings: adBlockSettings,
             compiledAdBlock: compiledAdBlockRules,
             darkModeSettings: darkModeSettings,
-            useOverlayScrollbars: appearanceSettings.useOverlayScrollbars
+            useOverlayScrollbars: appearanceSettings.useOverlayScrollbars,
+            experimentalSettings: experimentalSettings
         )
 
         managed.onMetadataChanged = { [weak self] tabID, title, urlString in
@@ -470,6 +484,7 @@ public final class BrowserStore {
             if powerSettings.pauseMediaInBackgroundTabs {
                 managedTabs[previousActiveTabID]?.setMediaPlaybackSuspended(true)
             }
+            managedTabs[previousActiveTabID]?.setBackgroundPowerState(true, settings: experimentalSettings)
         }
 
         activeSpaceID = targetID
@@ -478,6 +493,7 @@ public final class BrowserStore {
             spaces[sIdx].tabs[tIdx].lastAccessedAt = now
         }
         managedTabs[tabID]?.setMediaPlaybackSuspended(false)
+        managedTabs[tabID]?.setBackgroundPowerState(false, settings: experimentalSettings)
         scheduleSave()
     }
 
@@ -941,15 +957,17 @@ public final class BrowserStore {
         if let newActiveTabID {
             touchLastAccessed(tabID: newActiveTabID, at: now)
             managedTabs[newActiveTabID]?.setMediaPlaybackSuspended(false)
+            managedTabs[newActiveTabID]?.setBackgroundPowerState(false, settings: experimentalSettings)
         }
 
         if previousSpaceID != spaceID {
             if powerSettings.sleepHiddenSpacesOnSwitch {
                 sleepTabs(inSpaceID: previousSpaceID, preservingTabID: newActiveTabID)
-            } else if powerSettings.pauseMediaInBackgroundTabs,
-                      let previousActiveTabID,
-                      previousActiveTabID != newActiveTabID {
-                managedTabs[previousActiveTabID]?.setMediaPlaybackSuspended(true)
+            } else if let previousActiveTabID, previousActiveTabID != newActiveTabID {
+                if powerSettings.pauseMediaInBackgroundTabs {
+                    managedTabs[previousActiveTabID]?.setMediaPlaybackSuspended(true)
+                }
+                managedTabs[previousActiveTabID]?.setBackgroundPowerState(true, settings: experimentalSettings)
             }
         }
         scheduleSave()
@@ -1667,6 +1685,69 @@ public final class BrowserStore {
         }
     }
 
+    // MARK: - Experimental WebKit SPI Controls & Diagnostics
+
+    public var isSPISafeModeActive: Bool {
+        _ = spiSafeModeRevision
+        return WebKitSPI.isSafeModeActive
+    }
+
+    public var spiSafeModeReason: String? {
+        _ = spiSafeModeRevision
+        return WebKitSPI.safeModeReason
+    }
+
+    public func updateExperimentalSettings(_ mutate: (inout ExperimentalEngineSettings) -> Void) {
+        mutate(&experimentalSettings)
+        for managed in managedTabs.values {
+            managed.applyExperimentalSettings(experimentalSettings)
+        }
+        scheduleSave()
+    }
+
+    public func resetSPISafeMode() {
+        WebKitSPI.resetSafeMode()
+        spiSafeModeRevision += 1
+        for managed in managedTabs.values {
+            managed.applyExperimentalSettings(experimentalSettings)
+        }
+        showToast("Safe Mode cleared — Private SPIs re-enabled")
+    }
+
+    public func toggleResourceOverlayHUD() {
+        updateExperimentalSettings { $0.showResourceUsageOverlay.toggle() }
+        showToast(experimentalSettings.showResourceUsageOverlay ? "WebKit Resource HUD ON" : "WebKit Resource HUD OFF")
+    }
+
+    public func toggleCompositingBordersHUD() {
+        updateExperimentalSettings { $0.showCompositingBorders.toggle() }
+        showToast(experimentalSettings.showCompositingBorders ? "Compositing Borders HUD ON" : "Compositing Borders HUD OFF")
+    }
+
+    public func activeTabDiagnostics() -> WebKitTabDiagnostics? {
+        guard let tabID = activeTab?.id, let managed = managedTabs[tabID] else { return nil }
+        return managed.spiDiagnostics()
+    }
+
+    @discardableResult
+    public func suspendAllBackgroundTabsSPI() async -> Int {
+        guard experimentalSettings.masterSPIEnabled, !WebKitSPI.isSafeModeActive else {
+            showToast("Private SPIs disabled or in Safe Mode")
+            return 0
+        }
+        let currentID = activeTab?.id
+        var suspended = 0
+        for (tabID, managed) in managedTabs where tabID != currentID {
+            let diag = managed.spiDiagnostics()
+            if diag.isPlayingAudio { continue }
+            if await WebKitSPI.suspendPage(managed.webView) {
+                suspended += 1
+            }
+        }
+        showToast(suspended > 0 ? "Suspended \(suspended) background page\(suspended == 1 ? "" : "s") via SPI" : "No background pages suspended")
+        return suspended
+    }
+
     // MARK: - Persistence
 
     private func scheduleSave() {
@@ -1681,6 +1762,7 @@ public final class BrowserStore {
             appearanceSettings: appearanceSettings,
             translationSettings: translationSettings,
             powerSettings: powerSettings,
+            experimentalSettings: experimentalSettings,
             siteZoomLevels: siteZoomLevels
         )
         let url = stateFileURL
@@ -1702,6 +1784,7 @@ public final class BrowserStore {
             appearanceSettings: appearanceSettings,
             translationSettings: translationSettings,
             powerSettings: powerSettings,
+            experimentalSettings: experimentalSettings,
             siteZoomLevels: siteZoomLevels
         )
         Self.saveState(snapshot, to: stateFileURL)

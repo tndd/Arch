@@ -2,21 +2,74 @@ import AppKit
 import SwiftUI
 @preconcurrency import WebKit
 
-public struct WebViewContainer: NSViewRepresentable {
+/// Opaque AppKit host layer for WKWebView.
+/// Uses CoreAnimation's native `layer.cornerRadius` + `cornerCurve = .continuous` instead of
+/// SwiftUI `.clipShape` + `.shadow`, avoiding per-frame CAShapeLayer offscreen render passes
+/// and preserving WindowServer occlusion culling + Direct-to-Display video overlays.
+public final class OpaqueWebHostNSView: NSView {
+    public var hostCornerRadius: CGFloat = 8 {
+        didSet {
+            guard abs(oldValue - hostCornerRadius) > 0.01 else { return }
+            applyLayerStyle()
+        }
+    }
+
+    public override var isOpaque: Bool {
+        true
+    }
+
+    public init(cornerRadius: CGFloat = 8) {
+        self.hostCornerRadius = cornerRadius
+        super.init(frame: .zero)
+        wantsLayer = true
+        applyLayerStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyLayerStyle()
+    }
+
+    private func applyLayerStyle() {
+        guard let layer else { return }
+        layer.isOpaque = true
+        layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer.cornerRadius = hostCornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = hostCornerRadius > 0
+    }
+}
+
+public struct WebViewContainer: NSViewRepresentable, Equatable {
     public let managedTab: ManagedWebTab?
+    public let tabID: UUID?
+    public let cornerRadius: CGFloat
 
-    public init(managedTab: ManagedWebTab?) {
+    public init(managedTab: ManagedWebTab?, cornerRadius: CGFloat = 8) {
         self.managedTab = managedTab
+        self.tabID = managedTab?.tabID
+        self.cornerRadius = cornerRadius
     }
 
-    public func makeNSView(context: Context) -> NSView {
-        let container = NSView(frame: .zero)
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        return container
+    public nonisolated static func == (lhs: WebViewContainer, rhs: WebViewContainer) -> Bool {
+        lhs.tabID == rhs.tabID
+            && abs(lhs.cornerRadius - rhs.cornerRadius) < 0.01
     }
 
-    public func updateNSView(_ nsView: NSView, context: Context) {
+    public func makeNSView(context: Context) -> OpaqueWebHostNSView {
+        OpaqueWebHostNSView(cornerRadius: cornerRadius)
+    }
+
+    public func updateNSView(_ nsView: OpaqueWebHostNSView, context: Context) {
+        if abs(nsView.hostCornerRadius - cornerRadius) > 0.01 {
+            nsView.hostCornerRadius = cornerRadius
+        }
+
         let targetWebView = managedTab?.webView
 
         if let current = nsView.subviews.first, current === targetWebView {
@@ -39,36 +92,52 @@ public struct WebViewContainer: NSViewRepresentable {
     }
 }
 
-/// Configures the hosting NSWindow for an Arc-like ultra-thin frameless chrome
-/// with traffic lights aligned into the top-left of the sidebar.
+/// Configures the hosting NSWindow once per window for an Arc-like ultra-thin frameless chrome
+/// with an opaque backing store (eliminating unnecessary WindowServer alpha compositing).
 public struct WindowChromeConfigurator: NSViewRepresentable {
     public init() {}
 
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     public func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
+        let coordinator = context.coordinator
         DispatchQueue.main.async { [weak view] in
             guard let window = view?.window else { return }
-            configure(window: window)
+            coordinator.configureIfNeeded(window: window)
         }
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
         if let window = nsView.window {
-            configure(window: window)
+            context.coordinator.configureIfNeeded(window: window)
         }
     }
 
     @MainActor
-    private func configure(window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
-        // Must be false so SwiftUI `.draggable` items in the sidebar (Favorites, tabs, folders)
-        // start drag-and-drop cleanly instead of moving the entire window.
-        window.isMovableByWindowBackground = false
-        window.toolbar = nil
-        window.titlebarSeparatorStyle = .none
+    public final class Coordinator {
+        private weak var configuredWindow: NSWindow?
+
+        func configureIfNeeded(window: NSWindow) {
+            guard configuredWindow !== window else { return }
+            configuredWindow = window
+
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
+            // Keep the window opaque when no behind-window vibrancy is active so WindowServer
+            // skips desktop background blending under the browser window.
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
+            // Must be false so SwiftUI `.draggable` items in the sidebar (Favorites, tabs, folders)
+            // start drag-and-drop cleanly instead of moving the entire window.
+            window.isMovableByWindowBackground = false
+            window.toolbar = nil
+            window.titlebarSeparatorStyle = .none
+        }
     }
 }
 
@@ -108,21 +177,45 @@ public struct SidebarResizeHandleView: NSViewRepresentable {
         self.maxWidth = maxWidth
     }
 
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(width: $width, minWidth: minWidth, maxWidth: maxWidth)
+    }
+
     public func makeNSView(context: Context) -> ResizeDividerNSView {
         let view = ResizeDividerNSView()
-        view.onDragStart = { [width] in width }
+        let coordinator = context.coordinator
+        view.onDragStart = { coordinator.currentWidth }
         view.onDragChanged = { newWidth in
-            let clamped = min(maxWidth, max(minWidth, newWidth))
-            width = clamped
+            coordinator.applyWidth(newWidth)
         }
         return view
     }
 
     public func updateNSView(_ nsView: ResizeDividerNSView, context: Context) {
-        nsView.onDragStart = { [width] in width }
-        nsView.onDragChanged = { newWidth in
+        context.coordinator.width = $width
+        context.coordinator.minWidth = minWidth
+        context.coordinator.maxWidth = maxWidth
+    }
+
+    @MainActor
+    public final class Coordinator {
+        var width: Binding<CGFloat>
+        var minWidth: CGFloat
+        var maxWidth: CGFloat
+
+        init(width: Binding<CGFloat>, minWidth: CGFloat, maxWidth: CGFloat) {
+            self.width = width
+            self.minWidth = minWidth
+            self.maxWidth = maxWidth
+        }
+
+        var currentWidth: CGFloat {
+            width.wrappedValue
+        }
+
+        func applyWidth(_ newWidth: CGFloat) {
             let clamped = min(maxWidth, max(minWidth, newWidth))
-            width = clamped
+            width.wrappedValue = clamped
         }
     }
 }

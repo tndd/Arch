@@ -56,6 +56,8 @@ struct ArchCheck {
         let ytScript = AdBlockEngine.cosmeticUserScriptSource(settings: adSettings, compiled: compiled)
         check("AdBlock script includes YouTube json-prune & instant skip", ytScript.contains("adPlacements") && ytScript.contains("ytp-skip-ad-button"))
         check("YouTube AdBlocker avoids idle 120ms polling and uses MutationObserver", !ytScript.contains("setInterval(handleYouTubePlayerAd, 120)") && ytScript.contains("MutationObserver") && ytScript.contains("visibilitychange"))
+        check("AdBlock avoids tripping YouTube anti-adblock network canaries", !compiled.contentRuleListJSON.contains("ctier=L") && !compiled.contentRuleListJSON.contains("log_event") && compiled.contentRuleListJSON.contains("*youtube.com"))
+        check("YouTube AdBlocker avoids #player-ads honeypot and includes uBO anti-stall hooks", !compiled.contentRuleListJSON.contains("#player-ads") && ytScript.contains("onAbnormalityDetected") && ytScript.contains("onSnackbarMessage") && ytScript.contains("get_watch"))
 
         // 4. Dark Mode CSS & Per-Site Overrides
         var darkSettings = DarkModeSettings()
@@ -324,6 +326,98 @@ struct ArchCheck {
                 && reloaded.powerSettings.sleepHiddenSpacesOnSwitch == true
         }.value
         check("PowerSettings persists and auto-sleeps idle background tabs without affecting active tab", powerOK)
+
+        // 12. Phase A rendering pipeline checks: opaque WebView/host layer, hardware cornerCurve, Equatable container, folder icon cache
+        let pipelineOK = await MainActor.run { () -> Bool in
+            let host = OpaqueWebHostNSView(cornerRadius: 8)
+            let hostOpaque = host.isOpaque
+                && host.layer?.isOpaque == true
+                && host.layer?.cornerRadius == 8
+                && host.layer?.cornerCurve == .continuous
+                && host.layer?.masksToBounds == true
+
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-phase-a-\(UUID().uuidString)", isDirectory: true)
+            let tempURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            let tab = store.openTab(url: URL(string: "https://example.com")!)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            let webViewOpaque = managed.webView.isOpaque
+
+            let c1 = WebViewContainer(managedTab: managed, cornerRadius: 8)
+            let c2 = WebViewContainer(managedTab: managed, cornerRadius: 8)
+            let c3 = WebViewContainer(managedTab: managed, cornerRadius: 0)
+            let equatableOK = (c1 == c2) && (c1 != c3)
+
+            let img1 = ArcFolderIconCache.shared.image(isOpen: false, size: 20)
+            let img2 = ArcFolderIconCache.shared.image(isOpen: false, size: 20)
+            let cacheOK = (img1 === img2) && img1.size.width == 20
+
+            return hostOpaque && webViewOpaque && equatableOK && cacheOK
+        }
+        check("Phase A rendering pipeline: opaque WebView + CALayer continuous corners + Equatable container + cached folder icon", pipelineOK)
+
+        // 13. Phase B isolated WebKitSPI runtime probe, Crash-Loop Safe Mode watchdog, and ExperimentalEngineSettings persistence
+        let (coreSPIsPresent, safeModeOK, spiSettingsOK) = await MainActor.run { () -> (Bool, Bool, Bool) in
+            let probe = WebKitSPI.probeAllCapabilities()
+            let availableSymbols = Set(probe.filter(\.isAvailable).map(\.symbol))
+            let coreSPIsPresent = availableSymbols.contains("_setHiddenPageDOMTimerThrottlingAutoIncreases:")
+                && availableSymbols.contains("_suspendPage:")
+                && availableSymbols.contains("_resumePage:")
+                && availableSymbols.contains("_pauseAllAnimationsWithCompletionHandler:")
+                && availableSymbols.contains("ShouldTakeNearSuspendedAssertions")
+                && availableSymbols.contains("ForceWebGLUsesLowPower")
+                && availableSymbols.contains("_setResourceUsageOverlayVisible:")
+                && availableSymbols.contains("_setCompositingBordersVisible:")
+
+            // Verify Crash-Loop Safe Mode watchdog triggers after 2 consecutive incomplete launches and clears on reset
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-phase-b-\(UUID().uuidString)", isDirectory: true)
+            let sentinelURL = tempDir.appendingPathComponent("spi_boot_sentinel.json")
+            let stateURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let guardObj = SPISafeModeGuard.shared
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot1Normal = !guardObj.isSafeModeActive
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot2Normal = !guardObj.isSafeModeActive
+            guardObj.beginLaunchSession(sentinelURL: sentinelURL, forceSafeMode: false, stabilityDelaySeconds: 0, crashThreshold: 2)
+            let boot3SafeMode = guardObj.isSafeModeActive
+            guardObj.resetSafeMode()
+            let clearedOK = !guardObj.isSafeModeActive
+
+            // Verify ExperimentalEngineSettings persistence & live application to WKWebView
+            let store = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            store.updateExperimentalSettings {
+                $0.inactiveSchedulingPolicy = .throttle
+                $0.enableDeepPageSuspend = true
+                $0.prefer60FPS = false
+                $0.showResourceUsageOverlay = true
+            }
+            let tab = store.openTab(url: URL(string: "https://example.com")!)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            let diag = managed.spiDiagnostics()
+            let prefApplied = managed.webView.configuration.preferences.inactiveSchedulingPolicy == .throttle
+
+            store.saveImmediately()
+            let reloaded = BrowserStore(stateFileURL: stateURL, enableWebKitCompilation: false)
+            let persistedOK = reloaded.experimentalSettings.inactiveSchedulingPolicy == .throttle
+                && reloaded.experimentalSettings.enableDeepPageSuspend == true
+                && reloaded.experimentalSettings.prefer60FPS == false
+                && reloaded.experimentalSettings.showResourceUsageOverlay == true
+
+            return (
+                coreSPIsPresent,
+                boot1Normal && boot2Normal && boot3SafeMode && clearedOK,
+                prefApplied && persistedOK && diag.webProcessPID >= 0
+            )
+        }
+        check("Phase B WebKitSPI runtime probe detects all core macOS 15 SPIs & _WKFeatures", coreSPIsPresent)
+        check("Phase B Crash-Loop Safe Mode watchdog engages after 2 incomplete boots and resets cleanly", safeModeOK)
+        check("Phase B ExperimentalEngineSettings applies to WKWebView and persists cleanly", spiSettingsOK)
 
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {

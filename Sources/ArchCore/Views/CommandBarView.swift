@@ -120,6 +120,15 @@ public struct CommandBarView: View {
             .action(id: "sleep-background", title: "Sleep Background Tabs (Free Memory)", icon: "leaf.fill") {
                 store.sleepAllBackgroundTabs()
             },
+            .action(id: "spi-freeze-background", title: "Freeze Background Pages (WebKit SPI)", icon: "snowflake") {
+                Task { _ = await store.suspendAllBackgroundTabsSPI() }
+            },
+            .action(id: "toggle-resource-hud", title: "Toggle WebKit Resource Usage HUD", icon: "gauge.with.dots.needle.67percent") {
+                store.toggleResourceOverlayHUD()
+            },
+            .action(id: "toggle-compositing-hud", title: "Toggle Compositing Borders & Repaint HUD", icon: "square.grid.3x3") {
+                store.toggleCompositingBordersHUD()
+            },
             .action(id: "new-space", title: "Create New Space (⌘⇧N)", icon: "plus.square.on.square") {
                 store.editingSpaceID = nil
                 store.isSpaceEditorPresented = true
