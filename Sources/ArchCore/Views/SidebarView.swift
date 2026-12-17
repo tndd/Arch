@@ -754,15 +754,8 @@ private struct SidebarURLBarView: View {
 
     @State private var isSiteControlPresented: Bool = false
 
-    private var activeRuntime: TabRuntimeState? {
-        guard let tab = store.activeTab else { return nil }
-        return store.runtimeState(for: tab.id)
-    }
-
     var body: some View {
-        let isAdBlockActive = store.adBlockSettings.isActive(forHost: store.activeHost)
         let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
-        let blockedCount = activeRuntime?.blockedCount ?? 0
         let translationStatus = store.activeTabTranslationStatus
         let isTranslated: Bool = {
             if case .translated = translationStatus { return true }
@@ -851,9 +844,9 @@ private struct SidebarURLBarView: View {
                         )
                         .contentShape(Rectangle())
 
-                    if isDarkActive || (isAdBlockActive && blockedCount > 0) {
+                    if isDarkActive {
                         Circle()
-                            .fill(isDarkActive ? Color.yellow : Color.green)
+                            .fill(Color.yellow)
                             .frame(width: 5, height: 5)
                             .offset(x: -1, y: 1)
                     }

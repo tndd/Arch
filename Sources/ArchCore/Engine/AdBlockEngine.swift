@@ -9,7 +9,7 @@ public struct CompiledAdBlockRules: Sendable {
 }
 
 public enum AdBlockEngine {
-    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v2"
+    public static let ruleListIdentifier = "dev.arch.adblocker.rules.v3"
 
     public static let defaultAdDomains: [String] = [
         // Global major ad networks
@@ -92,19 +92,27 @@ public enum AdBlockEngine {
         "ads.nicovideo.jp"
     ]
 
-    /// First-party & specialized ad endpoints (e.g., YouTube ad/telemetry URLs).
+    /// Google ad-probe domains that YouTube actively checks as anti-adblock network canaries
+    /// (causing artificial 3–5s playback stalls & "Experiencing interruptions?" notices when
+    /// hard-blocked at the WKContentRuleList layer). On YouTube, ads are removed cleanly via
+    /// JSON pruning + CSS hiding instead of tripping these network probes.
+    private static let youtubeCanaryDomains: Set<String> = [
+        "doubleclick.net",
+        "static.doubleclick.net",
+        "googlesyndication.com",
+        "pagead2.googlesyndication.com",
+        "tpc.googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "adservice.google.co.jp",
+        "imasdk.googleapis.com",
+        "s0.2mdn.net"
+    ]
+
+    /// First-party & specialized ad endpoints that do not trip YouTube's anti-adblock delay.
     /// Note: WebKit regex engine does not support disjunctions (`|`).
     public static let specializedURLFilters: [String] = [
-        "^https?://([^/]+\\.)?youtube\\.com/api/stats/ads",
-        "^https?://([^/]+\\.)?youtube\\.com/pagead/",
-        "^https?://([^/]+\\.)?youtube\\.com/ptracking",
-        "^https?://([^/]+\\.)?youtube\\.com/get_midroll_info",
-        "^https?://([^/]+\\.)?youtube\\.com/youtubei/v1/log_event",
-        "^https?://([^/]+\\.)?youtube\\.com/pcs/activeview",
-        "^https?://([^/]+\\.)?googlevideo\\.com/ptracking",
-        "^https?://([^/]+\\.)?googlevideo\\.com/videoplayback.*[&?]oad=",
-        "^https?://([^/]+\\.)?googlevideo\\.com/videoplayback.*[&?]ctier=L",
-        "^https?://play\\.google\\.com/log"
+        "^https?://([^/]+\\.)?youtube\\.com/get_midroll_info"
     ]
 
     public static let defaultTrackerDomains: [String] = [
@@ -230,8 +238,14 @@ public enum AdBlockEngine {
                 "url-filter": makeURLFilter(for: clean),
                 "load-type": ["third-party"]
             ]
-            if !unlessDomains.isEmpty {
-                trigger["unless-domain"] = unlessDomains
+            var excluded = unlessDomains
+            if youtubeCanaryDomains.contains(clean) {
+                for ytHost in ["*youtube.com", "*youtu.be"] where !excluded.contains(ytHost) {
+                    excluded.append(ytHost)
+                }
+            }
+            if !excluded.isEmpty {
+                trigger["unless-domain"] = excluded
             }
             rules.append([
                 "trigger": trigger,
@@ -462,14 +476,12 @@ public enum AdBlockEngine {
                 } catch (_) {}
 
                 // Intercept fetch() for /youtubei/v1/player and /youtubei/v1/next
+                // (Let telemetry/canary requests pass untouched so YouTube does not trigger
+                // its artificial playback delay / "Experiencing interruptions?" anti-adblock stall.)
                 try {
                     const origFetch = window.fetch;
                     window.fetch = async function(...args) {
                         const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-                        if (reqUrl.includes('/api/stats/ads') || reqUrl.includes('/pagead/') || reqUrl.includes('/ptracking')) {
-                            reportBlocked(1);
-                            return new Response('', { status: 204 });
-                        }
                         const response = await origFetch.apply(this, args);
                         if (reqUrl.includes('/youtubei/v1/player') || reqUrl.includes('/youtubei/v1/next')) {
                             try {
