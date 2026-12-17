@@ -48,7 +48,6 @@ private final class SidebarDragSession {
     private func startReleaseMonitor() {
         monitorTask?.cancel()
         monitorTask = Task { @MainActor [weak self] in
-            // Wait briefly for AppKit drag session to engage mouse button
             try? await Task.sleep(for: .milliseconds(160))
             while !Task.isCancelled {
                 if (NSEvent.pressedMouseButtons & 1) == 0 {
@@ -230,14 +229,26 @@ private struct FolderLiveDropDelegate: DropDelegate {
     }
 }
 
+private struct SidebarThemePalette {
+    let isDarkTheme: Bool
+    let primaryText: Color
+    let secondaryText: Color
+    let surfaceFill: Color
+    let activeSurfaceFill: Color
+
+    init(isDarkTheme: Bool) {
+        self.isDarkTheme = isDarkTheme
+        self.primaryText = isDarkTheme ? .white.opacity(0.92) : .black.opacity(0.88)
+        self.secondaryText = isDarkTheme ? .white.opacity(0.56) : .black.opacity(0.54)
+        self.surfaceFill = isDarkTheme ? .white.opacity(0.09) : .black.opacity(0.065)
+        self.activeSurfaceFill = isDarkTheme ? .white.opacity(0.20) : .white.opacity(0.75)
+    }
+}
+
 public struct SidebarView: View {
     @Bindable public var store: BrowserStore
     @Namespace private var tabFlightNamespace
     @State private var dragSession = SidebarDragSession()
-    @State private var hoveredTabID: UUID?
-    @State private var hoveredFolderID: UUID?
-    @State private var isSpaceHeaderHovered: Bool = false
-    @State private var isSiteControlPresented: Bool = false
     @State private var isFavoritesDropTargeted: Bool = false
     @State private var isPinnedDropTargeted: Bool = false
     @State private var isTodayDropTargeted: Bool = false
@@ -263,49 +274,45 @@ public struct SidebarView: View {
         max(13.0, (fontSize * 1.05).rounded())
     }
 
-    private var isDarkTheme: Bool {
-        store.activeSpace.primaryColor.isDark
-    }
-
-    private var primaryText: Color {
-        isDarkTheme ? .white.opacity(0.92) : .black.opacity(0.88)
-    }
-
-    private var secondaryText: Color {
-        isDarkTheme ? .white.opacity(0.56) : .black.opacity(0.54)
-    }
-
-    private var surfaceFill: Color {
-        isDarkTheme ? .white.opacity(0.09) : .black.opacity(0.065)
-    }
-
-    private var activeSurfaceFill: Color {
-        isDarkTheme ? .white.opacity(0.20) : .white.opacity(0.75)
-    }
-
-    private var activeRuntime: TabRuntimeState? {
-        guard let tab = store.activeTab else { return nil }
-        return store.runtimeState(for: tab.id)
+    private var palette: SidebarThemePalette {
+        SidebarThemePalette(isDarkTheme: store.activeSpace.primaryColor.isDark)
     }
 
     public var body: some View {
+        let p = palette
+
         VStack(spacing: 8 * uiScale) {
-            compactHeaderBar
-            urlBarButton
+            // Isolated header observer (canGoBack/canGoForward/isLoading ticks stay local)
+            SidebarHeaderBarView(store: store, uiScale: uiScale, secondaryText: p.secondaryText)
+
+            // Isolated URL bar observer (blockedCount/translation/site control stays local)
+            SidebarURLBarView(
+                store: store,
+                fontSize: fontSize,
+                uiScale: uiScale,
+                palette: p
+            )
 
             GeometryReader { scrollGeo in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8 * uiScale) {
                         if !store.activeSpace.favoriteTabs.isEmpty || dragSession.draggingTabID != nil {
-                            favoritesGrid
+                            favoritesGrid(palette: p)
                                 .padding(.top, 2)
                         }
 
-                        spaceHeaderRow
-                        pinnedSection
-                        todayDivider
-                        newTabButton
-                        todaySection
+                        // Isolated space header (local hover state)
+                        SidebarSpaceHeaderRowView(
+                            store: store,
+                            fontSize: fontSize,
+                            uiScale: uiScale,
+                            secondaryText: p.secondaryText
+                        )
+
+                        pinnedSection(palette: p)
+                        todayDivider(palette: p)
+                        newTabButton(palette: p)
+                        todaySection(palette: p)
 
                         Spacer(minLength: 24)
                     }
@@ -317,18 +324,365 @@ public struct SidebarView: View {
                 }
             }
 
-            bottomArcBar
+            bottomArcBar(palette: p)
         }
         .padding(.horizontal, 8)
         .padding(.top, 6)
         .padding(.bottom, 8)
         .frame(width: store.sidebarWidth)
-        .foregroundStyle(primaryText)
+        .foregroundStyle(p.primaryText)
     }
 
-    // MARK: - Ultra-compact Single-Line Header
+    // MARK: - Favorites Grid (Live Spring Reordering — Lifts Original Tile)
 
-    private var compactHeaderBar: some View {
+    private func favoritesGrid(palette: SidebarThemePalette) -> some View {
+        let colCount = max(2, min(4, appearance.favoriteColumns))
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
+        let rawScale = CGFloat(appearance.uiScale)
+        let tileHeight = (colCount >= 4 ? 42.0 : (colCount == 3 ? 46.0 : 52.0)) * rawScale
+        let iconSize = (colCount >= 4 ? 17.5 : (colCount == 3 ? 19.0 : 20.5)) * rawScale
+
+        return Group {
+            if store.activeSpace.favoriteTabs.isEmpty {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                    .foregroundStyle(isFavoritesDropTargeted ? Color.accentColor : palette.secondaryText.opacity(0.4))
+                    .frame(height: tileHeight)
+                    .overlay {
+                        Text("Drop to add to Favorites")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.secondaryText)
+                    }
+            } else {
+                LazyVGrid(columns: columns, spacing: 7) {
+                    ForEach(store.activeSpace.favoriteTabs) { tab in
+                        let isSelected = store.activeTab?.id == tab.id
+                        let isLifted = dragSession.draggingTabID == tab.id
+
+                        ZStack {
+                            if isLifted {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(palette.surfaceFill.opacity(0.35))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                            .foregroundStyle(palette.primaryText.opacity(0.22))
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: tileHeight)
+                            } else {
+                                favoriteTileContent(tab: tab, isSelected: isSelected, tileHeight: tileHeight, iconSize: iconSize, palette: palette)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 10))
+                        .onTapGesture {
+                            store.selectTab(tab.id)
+                        }
+                        .help(tab.displayTitle)
+                        .onDrag({
+                            dragSession.beginDraggingTab(tab.id)
+                            return NSItemProvider(object: tab.id.uuidString as NSString)
+                        }, preview: {
+                            favoriteTileContent(tab: tab, isSelected: true, tileHeight: tileHeight, iconSize: iconSize, palette: palette)
+                                .frame(width: max(56, (store.sidebarWidth - 32) / CGFloat(colCount)))
+                                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                        })
+                        .onDrop(
+                            of: [UTType.text],
+                            delegate: TabLiveReorderDropDelegate(
+                                targetTabID: tab.id,
+                                store: store,
+                                dragSession: dragSession
+                            )
+                        )
+                        .contextMenu {
+                            SidebarTabContextMenuContent(store: store, tab: tab)
+                        }
+                    }
+                }
+            }
+        }
+        .onDrop(
+            of: [UTType.text],
+            delegate: FavoritesAreaDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isFavoritesDropTargeted
+            )
+        )
+    }
+
+    private func favoriteTileContent(tab: BrowserTab, isSelected: Bool, tileHeight: CGFloat, iconSize: CGFloat, palette: SidebarThemePalette) -> some View {
+        FaviconView(
+            host: URLResolver.host(for: tab.url),
+            fallbackText: tab.displayTitle,
+            size: iconSize,
+            isDarkBackground: palette.isDarkTheme
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: tileHeight)
+        .background(isSelected ? palette.activeSurfaceFill : palette.surfaceFill, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isSelected ? palette.primaryText.opacity(0.28) : .clear, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Pinned Section & Folders (Zero AnyView Type Erasure)
+
+    private func pinnedSection(palette: SidebarThemePalette) -> some View {
+        let topPinned = store.activeSpace.topLevelPinnedTabs
+        let rootFolders = store.activeSpace.childFolders(of: nil)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(topPinned) { tab in
+                SidebarTabRowView(
+                    store: store,
+                    dragSession: dragSession,
+                    tab: tab,
+                    indentLevel: 0,
+                    fontSize: fontSize,
+                    rowIconSize: rowIconSize,
+                    uiScale: uiScale,
+                    sidebarWidth: store.sidebarWidth,
+                    palette: palette,
+                    tabFlightNamespace: tabFlightNamespace
+                )
+            }
+
+            ForEach(rootFolders) { folder in
+                FolderTreeView(
+                    store: store,
+                    dragSession: dragSession,
+                    folder: folder,
+                    depth: 0,
+                    fontSize: fontSize,
+                    iconSize: rowIconSize,
+                    uiScale: uiScale,
+                    sidebarWidth: store.sidebarWidth,
+                    palette: palette,
+                    tabFlightNamespace: tabFlightNamespace
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 8, alignment: .topLeading)
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isPinnedDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
+        )
+        .onDrop(
+            of: [UTType.text],
+            delegate: PinnedSectionDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isPinnedDropTargeted
+            )
+        )
+    }
+
+    // MARK: - Divider, New Tab, and Today Tabs
+
+    private func todayDivider(palette: SidebarThemePalette) -> some View {
+        HStack(spacing: 6) {
+            Rectangle()
+                .fill(palette.secondaryText.opacity(0.22))
+                .frame(height: 1)
+
+            if !store.activeSpace.todayTabs.isEmpty {
+                Button("Clear") {
+                    store.clearTodayTabs()
+                }
+                .font(.system(size: max(10, fontSize - 2.5), weight: .medium))
+                .foregroundStyle(palette.secondaryText)
+                .buttonStyle(.plain)
+                .help("Clear unpinned Today tabs (⌘⇧K)")
+            }
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 2)
+    }
+
+    private func newTabButton(palette: SidebarThemePalette) -> some View {
+        Button {
+            store.presentCommandBar(mode: .newTab)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "plus")
+                    .font(.system(size: max(11, fontSize * 0.85), weight: .semibold))
+                    .frame(width: rowIconSize, height: rowIconSize)
+                Text("New Tab")
+                    .font(.system(size: fontSize, weight: .regular))
+                Spacer()
+            }
+            .foregroundStyle(palette.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6 * uiScale)
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func todaySection(palette: SidebarThemePalette) -> some View {
+        VStack(spacing: 4) {
+            ForEach(store.activeSpace.todayTabs) { tab in
+                SidebarTabRowView(
+                    store: store,
+                    dragSession: dragSession,
+                    tab: tab,
+                    indentLevel: 0,
+                    fontSize: fontSize,
+                    rowIconSize: rowIconSize,
+                    uiScale: uiScale,
+                    sidebarWidth: store.sidebarWidth,
+                    palette: palette,
+                    tabFlightNamespace: tabFlightNamespace
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .top)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isTodayDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
+        )
+        .onDrop(
+            of: [UTType.text],
+            delegate: TodaySectionDropDelegate(
+                store: store,
+                dragSession: dragSession,
+                isTargeted: $isTodayDropTargeted
+            )
+        )
+    }
+
+    // MARK: - Empty Sidebar Area Context Menu
+
+    @ViewBuilder
+    private var sidebarEmptyAreaContextMenu: some View {
+        Button("New Folder… (⌘⇧F)") {
+            store.presentNewFolderSheet(parentFolderID: nil)
+        }
+        Button("New Tab (⌘T)") {
+            store.presentCommandBar(mode: .newTab)
+        }
+        Divider()
+        if !store.activeSpace.todayTabs.isEmpty {
+            Button("Clear Today Tabs (⌘⇧K)") {
+                store.clearTodayTabs()
+            }
+            Divider()
+        }
+        Button("Edit Space \"\(store.activeSpace.name)\"…") {
+            store.editingSpaceID = store.activeSpaceID
+            store.isSpaceEditorPresented = true
+        }
+        Button("New Space… (⌘⇧N)") {
+            store.editingSpaceID = nil
+            store.isSpaceEditorPresented = true
+        }
+    }
+
+    // MARK: - Bottom Bar (Left: History Drawer, Center: Centered Spaces, Right: New Space +)
+
+    private func bottomArcBar(palette: SidebarThemePalette) -> some View {
+        ZStack {
+            HStack(spacing: 5) {
+                ForEach(store.activeSpaces) { space in
+                    let isSelected = space.id == store.activeSpaceID
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            store.selectSpace(space.id)
+                        }
+                    } label: {
+                        if isSelected {
+                            Image(systemName: space.iconName)
+                                .font(.system(size: 11.5 * uiScale, weight: .semibold))
+                                .foregroundStyle(palette.primaryText)
+                                .frame(width: 22, height: 22)
+                                .background(palette.activeSurfaceFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+                        } else {
+                            Circle()
+                                .fill(palette.secondaryText.opacity(0.65))
+                                .frame(width: 5.5, height: 5.5)
+                                .frame(width: 16, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(space.name) (Isolated Cookies)")
+                    .contextMenu {
+                        Button("Edit Space…") {
+                            store.editingSpaceID = space.id
+                            store.isSpaceEditorPresented = true
+                        }
+                        if store.activeSpaces.count > 1 {
+                            Divider()
+                            Button("Archive Space") {
+                                store.archiveSpace(space.id)
+                            }
+                            Button("Delete Space", role: .destructive) {
+                                store.deleteSpace(space.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 28)
+
+            HStack {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.toggleLibraryDrawer()
+                    }
+                } label: {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 12.5 * uiScale, weight: .medium))
+                        .foregroundStyle(store.isHistoryDrawerPresented ? palette.primaryText : palette.secondaryText)
+                        .frame(width: 24, height: 22)
+                        .background(
+                            store.isHistoryDrawerPresented ? palette.activeSurfaceFill : .clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Library — Spaces & History (⌘Y)")
+
+                Spacer()
+
+                Button {
+                    store.editingSpaceID = nil
+                    store.isSpaceEditorPresented = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5 * uiScale, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("New Space (⌘⇧N)")
+            }
+        }
+        .frame(height: 24)
+        .padding(.horizontal, 2)
+        .background(WindowDragRegionView())
+    }
+}
+
+// MARK: - Isolated Header Bar (Prevents Navigation/Loading State from Invalidating Tab List)
+
+private struct SidebarHeaderBarView: View {
+    let store: BrowserStore
+    let uiScale: CGFloat
+    let secondaryText: Color
+
+    private var activeRuntime: TabRuntimeState? {
+        guard let tab = store.activeTab else { return nil }
+        return store.runtimeState(for: tab.id)
+    }
+
+    var body: some View {
         HStack(spacing: 3) {
             Color.clear
                 .frame(width: 68, height: 22)
@@ -388,10 +742,24 @@ public struct SidebarView: View {
         .disabled(disabled)
         .help(help)
     }
+}
 
-    // MARK: - URL Pill with Integrated Arc Site Control Center
+// MARK: - Isolated URL Pill (Prevents AdBlock Counter / Popover State from Invalidating Tab List)
 
-    private var urlBarButton: some View {
+private struct SidebarURLBarView: View {
+    @Bindable var store: BrowserStore
+    let fontSize: CGFloat
+    let uiScale: CGFloat
+    let palette: SidebarThemePalette
+
+    @State private var isSiteControlPresented: Bool = false
+
+    private var activeRuntime: TabRuntimeState? {
+        guard let tab = store.activeTab else { return nil }
+        return store.runtimeState(for: tab.id)
+    }
+
+    var body: some View {
         let isAdBlockActive = store.adBlockSettings.isActive(forHost: store.activeHost)
         let isDarkActive = store.darkModeSettings.effectiveConfig(forHost: store.activeHost).isEnabled
         let blockedCount = activeRuntime?.blockedCount ?? 0
@@ -407,19 +775,18 @@ public struct SidebarView: View {
             }
         }()
 
-        return HStack(spacing: 5) {
+        HStack(spacing: 5) {
             Text(store.activeHost ?? (store.activeURLString.isEmpty ? "Search or enter URL..." : store.activeURLString))
                 .font(.system(size: max(11, fontSize - 0.5), weight: .regular))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .foregroundStyle(store.activeURLString.isEmpty ? secondaryText : primaryText.opacity(0.9))
+                .foregroundStyle(store.activeURLString.isEmpty ? palette.secondaryText : palette.primaryText.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     store.presentCommandBar(mode: .editCurrentURL)
                 }
 
-            // Arc-style contextual Translate icon (appears when foreign language is detected or translated)
             if store.shouldShowURLBarTranslateIcon {
                 Button {
                     store.isTranslationPopoverPresented.toggle()
@@ -434,13 +801,13 @@ public struct SidebarView: View {
                                 .foregroundStyle(
                                     isTranslated
                                         ? Color.accentColor
-                                        : (store.isTranslationPopoverPresented ? primaryText : secondaryText)
+                                        : (store.isTranslationPopoverPresented ? palette.primaryText : palette.secondaryText)
                                 )
                         }
                     }
                     .frame(width: 22, height: 20)
                     .background(
-                        (store.isTranslationPopoverPresented || isTranslated) ? activeSurfaceFill : .clear,
+                        (store.isTranslationPopoverPresented || isTranslated) ? palette.activeSurfaceFill : .clear,
                         in: RoundedRectangle(cornerRadius: 5)
                     )
                     .contentShape(Rectangle())
@@ -459,7 +826,7 @@ public struct SidebarView: View {
                 } label: {
                     Image(systemName: "link")
                         .font(.system(size: 11 * uiScale))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(palette.secondaryText)
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
@@ -474,12 +841,12 @@ public struct SidebarView: View {
                         .font(.system(size: 11.5 * uiScale, weight: .medium))
                         .foregroundStyle(
                             (isSiteControlPresented || isDarkActive)
-                                ? primaryText
-                                : secondaryText
+                                ? palette.primaryText
+                                : palette.secondaryText
                         )
                         .frame(width: 22, height: 20)
                         .background(
-                            isSiteControlPresented ? activeSurfaceFill : .clear,
+                            isSiteControlPresented ? palette.activeSurfaceFill : .clear,
                             in: RoundedRectangle(cornerRadius: 5)
                         )
                         .contentShape(Rectangle())
@@ -501,109 +868,22 @@ public struct SidebarView: View {
         .padding(.leading, 10)
         .padding(.trailing, 6)
         .padding(.vertical, 6.5 * uiScale)
-        .background(surfaceFill, in: RoundedRectangle(cornerRadius: 8))
+        .background(palette.surfaceFill, in: RoundedRectangle(cornerRadius: 8))
         .animation(.easeInOut(duration: 0.16), value: store.shouldShowURLBarTranslateIcon)
     }
+}
 
-    // MARK: - Favorites Grid (Live Spring Reordering — Lifts Original Tile)
+// MARK: - Isolated Space Header Row (Local Hover State)
 
-    private var favoritesGrid: some View {
-        let colCount = max(2, min(4, appearance.favoriteColumns))
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 7), count: colCount)
-        let rawScale = CGFloat(appearance.uiScale)
-        let tileHeight = (colCount >= 4 ? 42.0 : (colCount == 3 ? 46.0 : 52.0)) * rawScale
-        let iconSize = (colCount >= 4 ? 17.5 : (colCount == 3 ? 19.0 : 20.5)) * rawScale
+private struct SidebarSpaceHeaderRowView: View {
+    let store: BrowserStore
+    let fontSize: CGFloat
+    let uiScale: CGFloat
+    let secondaryText: Color
 
-        return Group {
-            if store.activeSpace.favoriteTabs.isEmpty {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                    .foregroundStyle(isFavoritesDropTargeted ? Color.accentColor : secondaryText.opacity(0.4))
-                    .frame(height: tileHeight)
-                    .overlay {
-                        Text("Drop to add to Favorites")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(secondaryText)
-                    }
-            } else {
-                LazyVGrid(columns: columns, spacing: 7) {
-                    ForEach(store.activeSpace.favoriteTabs) { tab in
-                        let isSelected = store.activeTab?.id == tab.id
-                        let isLifted = dragSession.draggingTabID == tab.id
+    @State private var isHovered: Bool = false
 
-                        ZStack {
-                            if isLifted {
-                                // Empty recessed slot while the tile itself is lifted under the cursor
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(surfaceFill.opacity(0.35))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                                            .foregroundStyle(primaryText.opacity(0.22))
-                                    )
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: tileHeight)
-                            } else {
-                                favoriteTileContent(tab: tab, isSelected: isSelected, tileHeight: tileHeight, iconSize: iconSize)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 10))
-                        .onTapGesture {
-                            store.selectTab(tab.id)
-                        }
-                        .help(tab.displayTitle)
-                        .onDrag({
-                            dragSession.beginDraggingTab(tab.id)
-                            return NSItemProvider(object: tab.id.uuidString as NSString)
-                        }, preview: {
-                            favoriteTileContent(tab: tab, isSelected: true, tileHeight: tileHeight, iconSize: iconSize)
-                                .frame(width: max(56, (store.sidebarWidth - 32) / CGFloat(colCount)))
-                                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-                        })
-                        .onDrop(
-                            of: [UTType.text],
-                            delegate: TabLiveReorderDropDelegate(
-                                targetTabID: tab.id,
-                                store: store,
-                                dragSession: dragSession
-                            )
-                        )
-                        .contextMenu {
-                            tabContextMenu(tab)
-                        }
-                    }
-                }
-            }
-        }
-        .onDrop(
-            of: [UTType.text],
-            delegate: FavoritesAreaDropDelegate(
-                store: store,
-                dragSession: dragSession,
-                isTargeted: $isFavoritesDropTargeted
-            )
-        )
-    }
-
-    private func favoriteTileContent(tab: BrowserTab, isSelected: Bool, tileHeight: CGFloat, iconSize: CGFloat) -> some View {
-        FaviconView(
-            host: URLResolver.host(for: tab.url),
-            fallbackText: tab.displayTitle,
-            size: iconSize,
-            isDarkBackground: isDarkTheme
-        )
-        .frame(maxWidth: .infinity)
-        .frame(height: tileHeight)
-        .background(isSelected ? activeSurfaceFill : surfaceFill, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(isSelected ? primaryText.opacity(0.28) : .clear, lineWidth: 1)
-        )
-    }
-
-    // MARK: - Space Header with Hover-Only Subtle Horizontal Ellipsis Menu
-
-    private var spaceHeaderRow: some View {
+    var body: some View {
         HStack(spacing: 5) {
             Text(store.activeSpace.name)
                 .font(.system(size: max(11, fontSize - 1.5), weight: .semibold))
@@ -651,185 +931,65 @@ public struct SidebarView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .opacity(isSpaceHeaderHovered ? 0.85 : 0.0)
-            .animation(.easeInOut(duration: 0.14), value: isSpaceHeaderHovered)
+            .opacity(isHovered ? 0.85 : 0.0)
+            .animation(.easeInOut(duration: 0.14), value: isHovered)
             .help("Space Options")
         }
         .padding(.horizontal, 4)
         .padding(.top, 4)
         .contentShape(Rectangle())
         .onHover { hovering in
-            isSpaceHeaderHovered = hovering
+            isHovered = hovering
         }
     }
+}
 
-    private var pinnedSection: some View {
-        let topPinned = store.activeSpace.topLevelPinnedTabs
-        let rootFolders = store.activeSpace.childFolders(of: nil)
+// MARK: - Isolated Tab Row View (Local Hover State — Hovering 1 Row Never Diffs Siblings)
 
-        return VStack(alignment: .leading, spacing: 4) {
-            ForEach(topPinned) { tab in
-                tabRow(tab, indentLevel: 0)
-            }
+private struct SidebarTabRowView: View {
+    let store: BrowserStore
+    @Bindable var dragSession: SidebarDragSession
+    let tab: BrowserTab
+    let indentLevel: Int
+    let fontSize: CGFloat
+    let rowIconSize: CGFloat
+    let uiScale: CGFloat
+    let sidebarWidth: CGFloat
+    let palette: SidebarThemePalette
+    let tabFlightNamespace: Namespace.ID
 
-            ForEach(rootFolders) { folder in
-                FolderTreeView(
-                    store: store,
-                    dragSession: dragSession,
-                    folder: folder,
-                    depth: 0,
-                    fontSize: fontSize,
-                    iconSize: rowIconSize,
-                    uiScale: uiScale,
-                    sidebarWidth: store.sidebarWidth,
-                    isDarkTheme: isDarkTheme,
-                    hoveredTabID: $hoveredTabID,
-                    hoveredFolderID: $hoveredFolderID,
-                    primaryText: primaryText,
-                    secondaryText: secondaryText,
-                    surfaceFill: surfaceFill,
-                    activeSurfaceFill: activeSurfaceFill,
-                    tabRowBuilder: { tab, depth in
-                        AnyView(tabRow(tab, indentLevel: depth))
-                    }
-                )
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 8, alignment: .topLeading)
-        .padding(.vertical, 2)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isPinnedDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
-        )
-        .onDrop(
-            of: [UTType.text],
-            delegate: PinnedSectionDropDelegate(
-                store: store,
-                dragSession: dragSession,
-                isTargeted: $isPinnedDropTargeted
-            )
-        )
+    @State private var isHovered: Bool = false
+
+    private var isSelected: Bool {
+        store.activeTab?.id == tab.id
     }
 
-    // MARK: - Divider, New Tab, and Today Tabs
-
-    private var todayDivider: some View {
-        HStack(spacing: 6) {
-            Rectangle()
-                .fill(secondaryText.opacity(0.22))
-                .frame(height: 1)
-
-            if !store.activeSpace.todayTabs.isEmpty {
-                Button("Clear") {
-                    store.clearTodayTabs()
-                }
-                .font(.system(size: max(10, fontSize - 2.5), weight: .medium))
-                .foregroundStyle(secondaryText)
-                .buttonStyle(.plain)
-                .help("Clear unpinned Today tabs (⌘⇧K)")
-            }
-        }
-        .padding(.vertical, 2)
-        .padding(.horizontal, 2)
+    private var isLifted: Bool {
+        dragSession.draggingTabID == tab.id
     }
 
-    private var newTabButton: some View {
-        Button {
-            store.presentCommandBar(mode: .newTab)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "plus")
-                    .font(.system(size: max(11, fontSize * 0.85), weight: .semibold))
-                    .frame(width: rowIconSize, height: rowIconSize)
-                Text("New Tab")
-                    .font(.system(size: fontSize, weight: .regular))
-                Spacer()
-            }
-            .foregroundStyle(secondaryText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6 * uiScale)
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
+    private var runtime: TabRuntimeState? {
+        store.runtimeState(for: tab.id)
     }
 
-    private var todaySection: some View {
-        VStack(spacing: 4) {
-            ForEach(store.activeSpace.todayTabs) { tab in
-                tabRow(tab, indentLevel: 0)
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 28, alignment: .top)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isTodayDropTargeted && dragSession.isDragging ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
-        )
-        .onDrop(
-            of: [UTType.text],
-            delegate: TodaySectionDropDelegate(
-                store: store,
-                dragSession: dragSession,
-                isTargeted: $isTodayDropTargeted
-            )
-        )
+    private var isLoaded: Bool {
+        store.isTabLoaded(tab.id)
     }
 
-    // MARK: - Empty Sidebar Area Context Menu
-
-    @ViewBuilder
-    private var sidebarEmptyAreaContextMenu: some View {
-        Button("New Folder… (⌘⇧F)") {
-            store.presentNewFolderSheet(parentFolderID: nil)
-        }
-        Button("New Tab (⌘T)") {
-            store.presentCommandBar(mode: .newTab)
-        }
-        Divider()
-        if !store.activeSpace.todayTabs.isEmpty {
-            Button("Clear Today Tabs (⌘⇧K)") {
-                store.clearTodayTabs()
-            }
-            Divider()
-        }
-        Button("Edit Space \"\(store.activeSpace.name)\"…") {
-            store.editingSpaceID = store.activeSpaceID
-            store.isSpaceEditorPresented = true
-        }
-        Button("New Space… (⌘⇧N)") {
-            store.editingSpaceID = nil
-            store.isSpaceEditorPresented = true
-        }
-    }
-
-    // MARK: - Tab Row (Live Lifted Drag & Spring Reordering)
-
-    private func tabRow(_ tab: BrowserTab, indentLevel: Int) -> some View {
-        let isSelected = store.activeTab?.id == tab.id
-        let isHovered = hoveredTabID == tab.id
-        let isLifted = dragSession.draggingTabID == tab.id
-        let runtime = store.runtimeState(for: tab.id)
-        let isLoaded = store.isTabLoaded(tab.id)
-
-        return ZStack {
+    var body: some View {
+        ZStack {
             if isLifted {
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(surfaceFill.opacity(0.32))
+                    .fill(palette.surfaceFill.opacity(0.32))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
                             .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                            .foregroundStyle(primaryText.opacity(0.2))
+                            .foregroundStyle(palette.primaryText.opacity(0.2))
                     )
                     .frame(height: max(28, fontSize + 12 * uiScale))
                     .padding(.leading, CGFloat(indentLevel * 14))
             } else {
-                tabRowBody(
-                    tab: tab,
-                    indentLevel: indentLevel,
-                    isSelected: isSelected,
-                    isHovered: isHovered,
-                    runtime: runtime,
-                    isLoaded: isLoaded
-                )
+                tabRowBody(indent: indentLevel, selected: isSelected, hovered: isHovered)
             }
         }
         .contentShape(RoundedRectangle(cornerRadius: 8))
@@ -838,23 +998,16 @@ public struct SidebarView: View {
             store.selectTab(tab.id)
         }
         .onHover { hovering in
-            hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
+            isHovered = hovering
         }
         .onDrag({
             dragSession.beginDraggingTab(tab.id)
             return NSItemProvider(object: tab.id.uuidString as NSString)
         }, preview: {
-            tabRowBody(
-                tab: tab,
-                indentLevel: 0,
-                isSelected: true,
-                isHovered: false,
-                runtime: runtime,
-                isLoaded: isLoaded
-            )
-            .frame(width: max(160, store.sidebarWidth - 20))
-            .background(store.activeSpace.primaryColor.color.opacity(0.95), in: RoundedRectangle(cornerRadius: 8))
-            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            tabRowBody(indent: 0, selected: true, hovered: false)
+                .frame(width: max(160, sidebarWidth - 20))
+                .background(store.activeSpace.primaryColor.color.opacity(0.95), in: RoundedRectangle(cornerRadius: 8))
+                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
         })
         .onDrop(
             of: [UTType.text],
@@ -865,53 +1018,49 @@ public struct SidebarView: View {
             )
         )
         .contextMenu {
-            tabContextMenu(tab)
+            SidebarTabContextMenuContent(store: store, tab: tab)
         }
     }
 
-    private func tabRowBody(
-        tab: BrowserTab,
-        indentLevel: Int,
-        isSelected: Bool,
-        isHovered: Bool,
-        runtime: TabRuntimeState?,
-        isLoaded: Bool
-    ) -> some View {
-        HStack(spacing: 8) {
-            if runtime?.isLoading == true {
+    private func tabRowBody(indent: Int, selected: Bool, hovered: Bool) -> some View {
+        let rt = runtime
+        let loaded = isLoaded
+
+        return HStack(spacing: 8) {
+            if rt?.isLoading == true {
                 ProgressView()
                     .controlSize(.mini)
                     .frame(width: rowIconSize, height: rowIconSize)
             } else {
                 FaviconView(
-                    host: URLResolver.host(for: runtime?.url ?? tab.url),
+                    host: URLResolver.host(for: rt?.url ?? tab.url),
                     fallbackText: tab.displayTitle,
                     size: rowIconSize,
-                    isDarkBackground: isDarkTheme
+                    isDarkBackground: palette.isDarkTheme
                 )
-                .opacity((tab.isPinned && !isLoaded && !isSelected) ? 0.72 : 1.0)
+                .opacity((tab.isPinned && !loaded && !selected) ? 0.72 : 1.0)
             }
 
-            Text(runtime?.title.isEmpty == false ? (runtime?.title ?? tab.displayTitle) : tab.displayTitle)
-                .font(.system(size: fontSize, weight: isSelected ? .medium : .regular))
+            Text(rt?.title.isEmpty == false ? (rt?.title ?? tab.displayTitle) : tab.displayTitle)
+                .font(.system(size: fontSize, weight: selected ? .medium : .regular))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(
-                    isSelected
-                        ? primaryText
-                        : primaryText.opacity((tab.isPinned && !isLoaded) ? 0.68 : 0.86)
+                    selected
+                        ? palette.primaryText
+                        : palette.primaryText.opacity((tab.isPinned && !loaded) ? 0.68 : 0.86)
                 )
 
             Spacer(minLength: 4)
 
-            if isHovered || isSelected {
+            if hovered || selected {
                 if tab.canResetToPinnedURL {
                     Button {
                         store.resetTabToPinnedURL(tabID: tab.id)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.system(size: max(9.5, fontSize * 0.72), weight: .semibold))
-                            .foregroundStyle(secondaryText)
+                            .foregroundStyle(palette.secondaryText)
                             .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.plain)
@@ -919,33 +1068,37 @@ public struct SidebarView: View {
                 }
 
                 Button {
-                    if tab.isPinned && isLoaded {
+                    if tab.isPinned && loaded {
                         store.closeOrSleepTab(tab.id)
                     } else {
                         store.deleteTab(tab.id)
                     }
                 } label: {
-                    Image(systemName: (tab.isPinned && isLoaded) ? "minus" : "xmark")
+                    Image(systemName: (tab.isPinned && loaded) ? "minus" : "xmark")
                         .font(.system(size: max(9.5, fontSize * 0.72), weight: .bold))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(palette.secondaryText)
                         .frame(width: 18, height: 18)
-                        .background(primaryText.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        .background(palette.primaryText.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                 }
                 .buttonStyle(.plain)
-                .help((tab.isPinned && isLoaded) ? "Unload Tab (⌘W)" : "Remove Tab")
+                .help((tab.isPinned && loaded) ? "Unload Tab (⌘W)" : "Remove Tab")
             }
         }
-        .padding(.leading, CGFloat(8 + indentLevel * 14))
+        .padding(.leading, CGFloat(8 + indent * 14))
         .padding(.trailing, 7)
         .padding(.vertical, 6 * uiScale)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? activeSurfaceFill : (isHovered ? surfaceFill.opacity(0.7) : .clear))
+                .fill(selected ? palette.activeSurfaceFill : (hovered ? palette.surfaceFill.opacity(0.7) : .clear))
         )
     }
+}
 
-    @ViewBuilder
-    private func tabContextMenu(_ tab: BrowserTab) -> some View {
+private struct SidebarTabContextMenuContent: View {
+    let store: BrowserStore
+    let tab: BrowserTab
+
+    var body: some View {
         Button(tab.isPinned ? "Unpin Tab (⌘D)" : "Pin Tab (⌘D)") {
             store.togglePin(tabID: tab.id)
         }
@@ -1010,94 +1163,9 @@ public struct SidebarView: View {
             }
         }
     }
-
-    // MARK: - Bottom Bar (Left: History Drawer, Center: Centered Spaces, Right: New Space +)
-
-    private var bottomArcBar: some View {
-        ZStack {
-            HStack(spacing: 5) {
-                ForEach(store.activeSpaces) { space in
-                    let isSelected = space.id == store.activeSpaceID
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            store.selectSpace(space.id)
-                        }
-                    } label: {
-                        if isSelected {
-                            Image(systemName: space.iconName)
-                                .font(.system(size: 11.5 * uiScale, weight: .semibold))
-                                .foregroundStyle(primaryText)
-                                .frame(width: 22, height: 22)
-                                .background(activeSurfaceFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
-                        } else {
-                            Circle()
-                                .fill(secondaryText.opacity(0.65))
-                                .frame(width: 5.5, height: 5.5)
-                                .frame(width: 16, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .help("\(space.name) (Isolated Cookies)")
-                    .contextMenu {
-                        Button("Edit Space…") {
-                            store.editingSpaceID = space.id
-                            store.isSpaceEditorPresented = true
-                        }
-                        if store.activeSpaces.count > 1 {
-                            Divider()
-                            Button("Archive Space") {
-                                store.archiveSpace(space.id)
-                            }
-                            Button("Delete Space", role: .destructive) {
-                                store.deleteSpace(space.id)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 28)
-
-            HStack {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        store.toggleLibraryDrawer()
-                    }
-                } label: {
-                    Image(systemName: "archivebox")
-                        .font(.system(size: 12.5 * uiScale, weight: .medium))
-                        .foregroundStyle(store.isHistoryDrawerPresented ? primaryText : secondaryText)
-                        .frame(width: 24, height: 22)
-                        .background(
-                            store.isHistoryDrawerPresented ? activeSurfaceFill : .clear,
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Library — Spaces & History (⌘Y)")
-
-                Spacer()
-
-                Button {
-                    store.editingSpaceID = nil
-                    store.isSpaceEditorPresented = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12.5 * uiScale, weight: .medium))
-                        .foregroundStyle(secondaryText)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("New Space (⌘⇧N)")
-            }
-        }
-        .frame(height: 24)
-        .padding(.horizontal, 2)
-        .background(WindowDragRegionView())
-    }
 }
+
+// MARK: - Isolated Recursive Folder Tree (Local Hover State, Zero AnyView)
 
 private struct FolderTreeView: View {
     @Bindable var store: BrowserStore
@@ -1108,20 +1176,11 @@ private struct FolderTreeView: View {
     let iconSize: CGFloat
     let uiScale: CGFloat
     let sidebarWidth: CGFloat
-    let isDarkTheme: Bool
-    @Binding var hoveredTabID: UUID?
-    @Binding var hoveredFolderID: UUID?
-    let primaryText: Color
-    let secondaryText: Color
-    let surfaceFill: Color
-    let activeSurfaceFill: Color
-    let tabRowBuilder: (BrowserTab, Int) -> AnyView
+    let palette: SidebarThemePalette
+    let tabFlightNamespace: Namespace.ID
 
+    @State private var isHovered: Bool = false
     @State private var isDropTargeted: Bool = false
-
-    private var isHovered: Bool {
-        hoveredFolderID == folder.id
-    }
 
     private var isLifted: Bool {
         dragSession.draggingFolderID == folder.id
@@ -1136,11 +1195,11 @@ private struct FolderTreeView: View {
             ZStack {
                 if isLifted {
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(surfaceFill.opacity(0.32))
+                        .fill(palette.surfaceFill.opacity(0.32))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
                                 .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                                .foregroundStyle(primaryText.opacity(0.2))
+                                .foregroundStyle(palette.primaryText.opacity(0.2))
                         )
                         .frame(height: max(28, fontSize + 12 * uiScale))
                         .padding(.leading, CGFloat(depth * 14))
@@ -1156,7 +1215,7 @@ private struct FolderTreeView: View {
                 }
             }
             .onHover { hovering in
-                hoveredFolderID = hovering ? folder.id : (hoveredFolderID == folder.id ? nil : hoveredFolderID)
+                isHovered = hovering
             }
             .onDrag({
                 dragSession.beginDraggingFolder(folder.id)
@@ -1204,12 +1263,23 @@ private struct FolderTreeView: View {
                 if childTabs.isEmpty && childFolders.isEmpty {
                     Text("Empty folder — drag tabs here")
                         .font(.system(size: max(10, fontSize - 2.5)))
-                        .foregroundStyle(secondaryText.opacity(0.55))
+                        .foregroundStyle(palette.secondaryText.opacity(0.55))
                         .padding(.leading, CGFloat(28 + depth * 14))
                         .padding(.vertical, 3)
                 } else {
                     ForEach(childTabs) { tab in
-                        tabRowBuilder(tab, depth + 1)
+                        SidebarTabRowView(
+                            store: store,
+                            dragSession: dragSession,
+                            tab: tab,
+                            indentLevel: depth + 1,
+                            fontSize: fontSize,
+                            rowIconSize: iconSize,
+                            uiScale: uiScale,
+                            sidebarWidth: sidebarWidth,
+                            palette: palette,
+                            tabFlightNamespace: tabFlightNamespace
+                        )
                     }
                     ForEach(childFolders) { sub in
                         FolderTreeView(
@@ -1221,14 +1291,8 @@ private struct FolderTreeView: View {
                             iconSize: iconSize,
                             uiScale: uiScale,
                             sidebarWidth: sidebarWidth,
-                            isDarkTheme: isDarkTheme,
-                            hoveredTabID: $hoveredTabID,
-                            hoveredFolderID: $hoveredFolderID,
-                            primaryText: primaryText,
-                            secondaryText: secondaryText,
-                            surfaceFill: surfaceFill,
-                            activeSurfaceFill: activeSurfaceFill,
-                            tabRowBuilder: tabRowBuilder
+                            palette: palette,
+                            tabFlightNamespace: tabFlightNamespace
                         )
                     }
                 }
@@ -1244,7 +1308,7 @@ private struct FolderTreeView: View {
                 InlineRenameTextField(
                     initialText: folder.name,
                     fontSize: fontSize,
-                    isDarkTheme: isDarkTheme,
+                    isDarkTheme: palette.isDarkTheme,
                     onCommit: { newName in
                         store.commitInlineFolderRename(folderID: folder.id, newName: newName)
                     },
@@ -1257,7 +1321,7 @@ private struct FolderTreeView: View {
                 Text(folder.name)
                     .font(.system(size: fontSize, weight: .medium))
                     .lineLimit(1)
-                    .foregroundStyle(primaryText.opacity(0.92))
+                    .foregroundStyle(palette.primaryText.opacity(0.92))
             }
 
             Spacer(minLength: 4)
@@ -1268,7 +1332,7 @@ private struct FolderTreeView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: max(10, fontSize * 0.75), weight: .semibold))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(palette.secondaryText)
                         .frame(width: 17, height: 17)
                 }
                 .buttonStyle(.plain)
@@ -1280,7 +1344,7 @@ private struct FolderTreeView: View {
         .padding(.vertical, 6 * uiScale)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isDropTargeted ? Color.accentColor.opacity(0.28) : (isHovered ? surfaceFill.opacity(0.7) : .clear))
+                .fill(isDropTargeted ? Color.accentColor.opacity(0.28) : (isHovered ? palette.surfaceFill.opacity(0.7) : .clear))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8)

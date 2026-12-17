@@ -1,8 +1,192 @@
 import AppKit
 import SwiftUI
 
+/// Caches rasterized Retina NSImages of ArcFolderIconView by `(isOpen, quantizedSize)` so
+/// sidebar redraws never rebuild vector paths inside a SwiftUI Canvas.
+@MainActor
+public final class ArcFolderIconCache {
+    public static let shared = ArcFolderIconCache()
+
+    private struct Key: Hashable {
+        let isOpen: Bool
+        let sizeTenths: Int
+    }
+
+    private var cache: [Key: NSImage] = [:]
+
+    private init() {}
+
+    public var cachedCount: Int {
+        cache.count
+    }
+
+    public func image(isOpen: Bool, size: CGFloat) -> NSImage {
+        let key = Key(isOpen: isOpen, sizeTenths: Int((size * 10).rounded()))
+        if let existing = cache[key] {
+            return existing
+        }
+        let rendered = renderFolderIcon(isOpen: isOpen, size: size)
+        cache[key] = rendered
+        return rendered
+    }
+
+    private func renderFolderIcon(isOpen: Bool, size: CGFloat) -> NSImage {
+        let scale: CGFloat = 2.0
+        let pixelDim = max(16, Int((size * scale).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelDim,
+            height: pixelDim,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelDim * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return NSImage(size: NSSize(width: size, height: size))
+        }
+
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        // Flip to top-left origin so vector geometry matches SwiftUI Canvas coordinates identically
+        ctx.translateBy(x: 0, y: CGFloat(pixelDim))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        let w = size
+        let h = size
+        let lineWidth = max(1.15, size * 0.085)
+        let inset = lineWidth * 0.65
+
+        let backTabColor = CGColor(srgbRed: 0.62, green: 0.69, blue: 0.98, alpha: 0.92)
+        let white95 = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95)
+        let white90 = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.90)
+        let white88 = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.88)
+
+        func fillVerticalBlueGradient(in path: CGPath, topY: CGFloat, bottomY: CGFloat, topRed: CGFloat, topGreen: CGFloat, bottomRed: CGFloat) {
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.clip()
+            let colors = [
+                CGColor(srgbRed: topRed, green: topGreen, blue: 1.0, alpha: 1.0),
+                CGColor(srgbRed: bottomRed, green: 0.22, blue: 0.96, alpha: 1.0)
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0, 1]) {
+                ctx.drawLinearGradient(
+                    grad,
+                    start: CGPoint(x: w * 0.5, y: topY),
+                    end: CGPoint(x: w * 0.5, y: bottomY),
+                    options: []
+                )
+            }
+            ctx.restoreGState()
+        }
+
+        if isOpen {
+            let r = w * 0.12
+            let tabW = w * 0.36
+            let tabH = h * 0.16
+            let topY = inset + h * 0.08
+            let bottomY = h - inset - h * 0.06
+            let leftX = inset + w * 0.02
+            let rightX = w - inset - w * 0.12
+
+            let back = CGMutablePath()
+            back.move(to: CGPoint(x: leftX, y: topY + r))
+            back.addQuadCurve(to: CGPoint(x: leftX + r, y: topY), control: CGPoint(x: leftX, y: topY))
+            back.addLine(to: CGPoint(x: leftX + tabW - r * 0.5, y: topY))
+            back.addLine(to: CGPoint(x: leftX + tabW + tabH * 0.65, y: topY + tabH))
+            back.addLine(to: CGPoint(x: rightX - r, y: topY + tabH))
+            back.addQuadCurve(to: CGPoint(x: rightX, y: topY + tabH + r), control: CGPoint(x: rightX, y: topY + tabH))
+            back.addLine(to: CGPoint(x: rightX, y: bottomY - r))
+            back.addQuadCurve(to: CGPoint(x: rightX - r, y: bottomY), control: CGPoint(x: rightX, y: bottomY))
+            back.addLine(to: CGPoint(x: leftX + r, y: bottomY))
+            back.addQuadCurve(to: CGPoint(x: leftX, y: bottomY - r), control: CGPoint(x: leftX, y: bottomY))
+            back.closeSubpath()
+
+            ctx.setFillColor(backTabColor)
+            ctx.addPath(back)
+            ctx.fillPath()
+
+            ctx.setStrokeColor(white90)
+            ctx.setLineWidth(lineWidth)
+            ctx.addPath(back)
+            ctx.strokePath()
+
+            let flTopLeft = CGPoint(x: leftX + w * 0.14, y: topY + h * 0.24)
+            let flTopRight = CGPoint(x: w - inset, y: topY + h * 0.24)
+            let flBotRight = CGPoint(x: w - inset - w * 0.13, y: bottomY)
+            let flBotLeft = CGPoint(x: leftX + w * 0.04, y: bottomY)
+
+            let front = CGMutablePath()
+            front.move(to: CGPoint(x: flTopLeft.x + r * 0.6, y: flTopLeft.y))
+            front.addLine(to: CGPoint(x: flTopRight.x - r * 0.6, y: flTopRight.y))
+            front.addQuadCurve(to: CGPoint(x: flTopRight.x - w * 0.02, y: flTopRight.y + r), control: flTopRight)
+            front.addLine(to: CGPoint(x: flBotRight.x + w * 0.02, y: flBotRight.y - r * 0.6))
+            front.addQuadCurve(to: CGPoint(x: flBotRight.x - r * 0.7, y: flBotRight.y), control: flBotRight)
+            front.addLine(to: CGPoint(x: flBotLeft.x + r * 0.7, y: flBotLeft.y))
+            front.addQuadCurve(to: CGPoint(x: flBotLeft.x + w * 0.01, y: flBotLeft.y - r * 0.7), control: flBotLeft)
+            front.addLine(to: CGPoint(x: flTopLeft.x - w * 0.01, y: flTopLeft.y + r * 0.8))
+            front.addQuadCurve(to: CGPoint(x: flTopLeft.x + r * 0.6, y: flTopLeft.y), control: flTopLeft)
+            front.closeSubpath()
+
+            fillVerticalBlueGradient(in: front, topY: flTopLeft.y, bottomY: bottomY, topRed: 0.20, topGreen: 0.32, bottomRed: 0.12)
+
+            ctx.setStrokeColor(white95)
+            ctx.setLineWidth(lineWidth)
+            ctx.addPath(front)
+            ctx.strokePath()
+        } else {
+            let r = w * 0.14
+            let topY = inset + h * 0.09
+            let bodyTopY = topY + h * 0.15
+            let bottomY = h - inset - h * 0.07
+            let leftX = inset + w * 0.03
+            let rightX = w - inset - w * 0.03
+            let tabEndX = leftX + w * 0.42
+
+            let tabPath = CGMutablePath()
+            tabPath.move(to: CGPoint(x: leftX, y: bodyTopY + r))
+            tabPath.addLine(to: CGPoint(x: leftX, y: topY + r * 0.8))
+            tabPath.addQuadCurve(to: CGPoint(x: leftX + r * 0.8, y: topY), control: CGPoint(x: leftX, y: topY))
+            tabPath.addLine(to: CGPoint(x: tabEndX - r * 0.5, y: topY))
+            tabPath.addLine(to: CGPoint(x: tabEndX + h * 0.12, y: bodyTopY))
+            tabPath.addLine(to: CGPoint(x: rightX - r, y: bodyTopY))
+            tabPath.addQuadCurve(to: CGPoint(x: rightX, y: bodyTopY + r), control: CGPoint(x: rightX, y: bodyTopY))
+            tabPath.addLine(to: CGPoint(x: rightX, y: bottomY - r))
+            tabPath.addQuadCurve(to: CGPoint(x: rightX - r, y: bottomY), control: CGPoint(x: rightX, y: bottomY))
+            tabPath.addLine(to: CGPoint(x: leftX + r, y: bottomY))
+            tabPath.addQuadCurve(to: CGPoint(x: leftX, y: bottomY - r), control: CGPoint(x: leftX, y: bottomY))
+            tabPath.closeSubpath()
+
+            ctx.setFillColor(backTabColor)
+            ctx.addPath(tabPath)
+            ctx.fillPath()
+
+            let frontRect = CGRect(x: leftX, y: bodyTopY, width: rightX - leftX, height: bottomY - bodyTopY)
+            let frontPath = CGPath(roundedRect: frontRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            fillVerticalBlueGradient(in: frontPath, topY: frontRect.minY, bottomY: frontRect.maxY, topRed: 0.21, topGreen: 0.34, bottomRed: 0.11)
+
+            ctx.setStrokeColor(white95)
+            ctx.setLineWidth(lineWidth)
+            ctx.addPath(tabPath)
+            ctx.strokePath()
+
+            ctx.setStrokeColor(white88)
+            ctx.setLineWidth(lineWidth * 0.85)
+            ctx.move(to: CGPoint(x: leftX + lineWidth * 0.3, y: bodyTopY))
+            ctx.addLine(to: CGPoint(x: rightX - lineWidth * 0.3, y: bodyTopY))
+            ctx.strokePath()
+        }
+
+        guard let cg = ctx.makeImage() else {
+            return NSImage(size: NSSize(width: size, height: size))
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: size, height: size))
+    }
+}
+
 /// Custom vector folder icon matching Arc's vibrant cobalt-blue fill with crisp white outline,
-/// supporting both closed and open tilted-flap states.
+/// backed by `ArcFolderIconCache` to avoid per-redraw SwiftUI Canvas work.
 public struct ArcFolderIconView: View {
     public let isOpen: Bool
     public let size: CGFloat
@@ -12,126 +196,11 @@ public struct ArcFolderIconView: View {
         self.size = size
     }
 
-    private var fillGradient: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color(.sRGB, red: 0.19, green: 0.31, blue: 1.0, opacity: 1.0),
-                Color(.sRGB, red: 0.12, green: 0.22, blue: 0.96, opacity: 1.0)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private var backTabColor: Color {
-        Color(.sRGB, red: 0.62, green: 0.69, blue: 0.98, opacity: 0.92)
-    }
-
     public var body: some View {
-        Canvas { context, canvasSize in
-            let w = canvasSize.width
-            let h = canvasSize.height
-            let lineWidth = max(1.15, size * 0.085)
-            let inset = lineWidth * 0.65
-
-            if isOpen {
-                // Back folder body (upright, slightly lighter)
-                var back = Path()
-                let r = w * 0.12
-                let tabW = w * 0.36
-                let tabH = h * 0.16
-                let topY = inset + h * 0.08
-                let bottomY = h - inset - h * 0.06
-                let leftX = inset + w * 0.02
-                let rightX = w - inset - w * 0.12
-
-                back.move(to: CGPoint(x: leftX, y: topY + r))
-                back.addQuadCurve(to: CGPoint(x: leftX + r, y: topY), control: CGPoint(x: leftX, y: topY))
-                back.addLine(to: CGPoint(x: leftX + tabW - r * 0.5, y: topY))
-                back.addLine(to: CGPoint(x: leftX + tabW + tabH * 0.65, y: topY + tabH))
-                back.addLine(to: CGPoint(x: rightX - r, y: topY + tabH))
-                back.addQuadCurve(to: CGPoint(x: rightX, y: topY + tabH + r), control: CGPoint(x: rightX, y: topY + tabH))
-                back.addLine(to: CGPoint(x: rightX, y: bottomY - r))
-                back.addQuadCurve(to: CGPoint(x: rightX - r, y: bottomY), control: CGPoint(x: rightX, y: bottomY))
-                back.addLine(to: CGPoint(x: leftX + r, y: bottomY))
-                back.addQuadCurve(to: CGPoint(x: leftX, y: bottomY - r), control: CGPoint(x: leftX, y: bottomY))
-                back.closeSubpath()
-
-                context.fill(back, with: .color(backTabColor))
-                context.stroke(back, with: .color(.white.opacity(0.9)), lineWidth: lineWidth)
-
-                // Front tilted open flap (vibrant blue)
-                var front = Path()
-                let flTopLeft = CGPoint(x: leftX + w * 0.14, y: topY + h * 0.24)
-                let flTopRight = CGPoint(x: w - inset, y: topY + h * 0.24)
-                let flBotRight = CGPoint(x: w - inset - w * 0.13, y: bottomY)
-                let flBotLeft = CGPoint(x: leftX + w * 0.04, y: bottomY)
-
-                front.move(to: CGPoint(x: flTopLeft.x + r * 0.6, y: flTopLeft.y))
-                front.addLine(to: CGPoint(x: flTopRight.x - r * 0.6, y: flTopRight.y))
-                front.addQuadCurve(to: CGPoint(x: flTopRight.x - w * 0.02, y: flTopRight.y + r), control: flTopRight)
-                front.addLine(to: CGPoint(x: flBotRight.x + w * 0.02, y: flBotRight.y - r * 0.6))
-                front.addQuadCurve(to: CGPoint(x: flBotRight.x - r * 0.7, y: flBotRight.y), control: flBotRight)
-                front.addLine(to: CGPoint(x: flBotLeft.x + r * 0.7, y: flBotLeft.y))
-                front.addQuadCurve(to: CGPoint(x: flBotLeft.x + w * 0.01, y: flBotLeft.y - r * 0.7), control: flBotLeft)
-                front.addLine(to: CGPoint(x: flTopLeft.x - w * 0.01, y: flTopLeft.y + r * 0.8))
-                front.addQuadCurve(to: CGPoint(x: flTopLeft.x + r * 0.6, y: flTopLeft.y), control: flTopLeft)
-                front.closeSubpath()
-
-                context.fill(front, with: .linearGradient(
-                    Gradient(colors: [
-                        Color(.sRGB, red: 0.20, green: 0.32, blue: 1.0, opacity: 1.0),
-                        Color(.sRGB, red: 0.12, green: 0.22, blue: 0.96, opacity: 1.0)
-                    ]),
-                    startPoint: CGPoint(x: w * 0.5, y: flTopLeft.y),
-                    endPoint: CGPoint(x: w * 0.5, y: bottomY)
-                ))
-                context.stroke(front, with: .color(.white.opacity(0.95)), lineWidth: lineWidth)
-            } else {
-                // Closed folder: back tab + vibrant blue front body with crisp white outline
-                let r = w * 0.14
-                let topY = inset + h * 0.09
-                let bodyTopY = topY + h * 0.15
-                let bottomY = h - inset - h * 0.07
-                let leftX = inset + w * 0.03
-                let rightX = w - inset - w * 0.03
-                let tabEndX = leftX + w * 0.42
-
-                var tabPath = Path()
-                tabPath.move(to: CGPoint(x: leftX, y: bodyTopY + r))
-                tabPath.addLine(to: CGPoint(x: leftX, y: topY + r * 0.8))
-                tabPath.addQuadCurve(to: CGPoint(x: leftX + r * 0.8, y: topY), control: CGPoint(x: leftX, y: topY))
-                tabPath.addLine(to: CGPoint(x: tabEndX - r * 0.5, y: topY))
-                tabPath.addLine(to: CGPoint(x: tabEndX + h * 0.12, y: bodyTopY))
-                tabPath.addLine(to: CGPoint(x: rightX - r, y: bodyTopY))
-                tabPath.addQuadCurve(to: CGPoint(x: rightX, y: bodyTopY + r), control: CGPoint(x: rightX, y: bodyTopY))
-                tabPath.addLine(to: CGPoint(x: rightX, y: bottomY - r))
-                tabPath.addQuadCurve(to: CGPoint(x: rightX - r, y: bottomY), control: CGPoint(x: rightX, y: bottomY))
-                tabPath.addLine(to: CGPoint(x: leftX + r, y: bottomY))
-                tabPath.addQuadCurve(to: CGPoint(x: leftX, y: bottomY - r), control: CGPoint(x: leftX, y: bottomY))
-                tabPath.closeSubpath()
-
-                context.fill(tabPath, with: .color(backTabColor))
-
-                let frontRect = CGRect(x: leftX, y: bodyTopY, width: rightX - leftX, height: bottomY - bodyTopY)
-                let frontPath = Path(roundedRect: frontRect, cornerRadius: r)
-                context.fill(frontPath, with: .linearGradient(
-                    Gradient(colors: [
-                        Color(.sRGB, red: 0.21, green: 0.34, blue: 1.0, opacity: 1.0),
-                        Color(.sRGB, red: 0.11, green: 0.22, blue: 0.96, opacity: 1.0)
-                    ]),
-                    startPoint: CGPoint(x: frontRect.midX, y: frontRect.minY),
-                    endPoint: CGPoint(x: frontRect.midX, y: frontRect.maxY)
-                ))
-
-                context.stroke(tabPath, with: .color(.white.opacity(0.95)), lineWidth: lineWidth)
-                var divider = Path()
-                divider.move(to: CGPoint(x: leftX + lineWidth * 0.3, y: bodyTopY))
-                divider.addLine(to: CGPoint(x: rightX - lineWidth * 0.3, y: bodyTopY))
-                context.stroke(divider, with: .color(.white.opacity(0.88)), lineWidth: lineWidth * 0.85)
-            }
-        }
-        .frame(width: size, height: size)
+        Image(nsImage: ArcFolderIconCache.shared.image(isOpen: isOpen, size: size))
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
     }
 }
 

@@ -8,28 +8,10 @@ public struct MainWindowView: View {
         self.store = store
     }
 
-    private var activeRuntime: TabRuntimeState? {
-        guard let tab = store.activeTab else { return nil }
-        return store.runtimeState(for: tab.id)
-    }
-
     public var body: some View {
         ZStack(alignment: .leading) {
-            // Arc-style Space theme gradient background frame
-            LinearGradient(
-                colors: [
-                    store.activeSpace.primaryColor.color,
-                    store.activeSpace.secondaryColor.color
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-            .overlay(alignment: .top) {
-                WindowDragRegionView()
-                    .frame(height: max(10, CGFloat(store.appearanceSettings.bezelThickness)))
-                    .ignoresSafeArea(.container, edges: .top)
-            }
+            // Isolated Space theme gradient backdrop so tab metadata ticks don't invalidate sibling subtrees
+            SpaceThemeBackdropView(store: store)
 
             HStack(spacing: 0) {
                 if store.isSidebarVisible {
@@ -48,59 +30,8 @@ public struct MainWindowView: View {
                     .frame(width: 6)
                 }
 
-                // Web content canvas with Arc's ultra-thin bezel (6pt top/right/bottom)
-                ZStack(alignment: .top) {
-                    VStack(spacing: 0) {
-                        if let drm = store.activeDRMService {
-                            drmNoticeBanner(for: drm)
-                        }
-
-                        if let managed = store.activeManagedTab {
-                            WebViewContainer(managedTab: managed)
-                        } else {
-                            emptyCanvasView
-                        }
-                    }
-
-                    // Slim top progress bar
-                    if let runtime = activeRuntime, runtime.isLoading {
-                        GeometryReader { geo in
-                            Rectangle()
-                                .fill(Color.accentColor)
-                                .frame(width: geo.size.width * max(0.08, runtime.estimatedProgress), height: 2)
-                                .animation(.easeOut(duration: 0.15), value: runtime.estimatedProgress)
-                        }
-                        .frame(height: 2)
-                    }
-
-                    // Floating sidebar reveal button when sidebar is collapsed
-                    if !store.isSidebarVisible {
-                        HStack {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    store.toggleSidebar()
-                                }
-                            } label: {
-                                Image(systemName: "sidebar.left")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .padding(6)
-                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 28)
-                            .padding(.leading, 10)
-                            .help("Show Sidebar (⌘S)")
-
-                            Spacer()
-                        }
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .shadow(color: .black.opacity(0.20), radius: 6, y: 1)
-                .padding(.top, CGFloat(store.appearanceSettings.bezelThickness))
-                .padding(.bottom, CGFloat(store.appearanceSettings.bezelThickness))
-                .padding(.trailing, CGFloat(store.appearanceSettings.bezelThickness))
-                .padding(.leading, store.isSidebarVisible ? 0 : CGFloat(store.appearanceSettings.bezelThickness))
+                // Isolated Web canvas: zero SwiftUI .clipShape / .shadow offscreen passes
+                WebCanvasSectionView(store: store)
             }
             .ignoresSafeArea(.container, edges: .top)
 
@@ -128,23 +59,9 @@ public struct MainWindowView: View {
                     .zIndex(20)
             }
 
-            if let toast = store.toastMessage {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThickMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-                        .padding(.bottom, 22)
-                }
-                .frame(maxWidth: .infinity)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .allowsHitTesting(false)
+            // Isolated toast observer so showing/hiding toasts never re-evaluates MainWindowView or WebViewContainer
+            ToastOverlayView(store: store)
                 .zIndex(30)
-            }
         }
         .background(WindowChromeConfigurator())
         .sheet(isPresented: $store.isSpaceEditorPresented) {
@@ -159,54 +76,174 @@ public struct MainWindowView: View {
         .frame(minWidth: 860, minHeight: 580)
         .animation(.easeInOut(duration: 0.18), value: store.isHistoryDrawerPresented)
         .animation(.easeInOut(duration: 0.16), value: store.isCommandBarPresented)
-        .animation(.easeInOut(duration: 0.18), value: store.toastMessage)
     }
+}
 
-    private func drmNoticeBanner(for match: DRMServiceMatch) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "play.tv")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.orange)
+private struct SpaceThemeBackdropView: View {
+    let store: BrowserStore
 
-            Text("\(match.serviceName) uses DRM video protection. If playback fails in WKWebView, hand off to Safari or Chrome:")
-                .font(.system(size: 11.5))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 6)
-
-            Button("Open in Safari") {
-                store.openCurrentInSafari()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-
-            if let chromeName = MediaCompatibility.installedChromeName() {
-                Button("Open in \(chromeName)") {
-                    store.openCurrentInChromium()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-
-            Button {
-                store.dismissDRMBannerForCurrentSite()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss for \(match.domain)")
+    var body: some View {
+        LinearGradient(
+            colors: [
+                store.activeSpace.primaryColor.color,
+                store.activeSpace.secondaryColor.color
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .ignoresSafeArea()
+        .overlay(alignment: .top) {
+            WindowDragRegionView()
+                .frame(height: max(10, CGFloat(store.appearanceSettings.bezelThickness)))
+                .ignoresSafeArea(.container, edges: .top)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.regularMaterial)
+    }
+}
+
+private struct WebCanvasSectionView: View {
+    let store: BrowserStore
+
+    var body: some View {
+        let bezel = CGFloat(store.appearanceSettings.bezelThickness)
+        let hasDRMBanner = store.activeDRMService != nil
+
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                DRMBannerContainerView(store: store)
+
+                if let managed = store.activeManagedTab {
+                    // Hardware CALayer cornerRadius on OpaqueWebHostNSView + .equatable() guard
+                    WebViewContainer(managedTab: managed, cornerRadius: hasDRMBanner ? 0 : 8)
+                        .equatable()
+                } else {
+                    EmptyCanvasView(store: store)
+                }
+            }
+
+            // Isolated progress bar observer so estimatedProgress updates don't touch WebViewContainer
+            TopProgressBarOverlayView(store: store)
+
+            // Floating sidebar reveal button when sidebar is collapsed (opaque pill — zero withinWindow blur over WKWebView)
+            if !store.isSidebarVisible {
+                HStack {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.toggleSidebar()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(6)
+                            .background(
+                                Color(.sRGB, red: 0.13, green: 0.13, blue: 0.16, opacity: 0.94),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(.white.opacity(0.14), lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 28)
+                    .padding(.leading, 10)
+                    .help("Show Sidebar (⌘S)")
+
+                    Spacer()
+                }
+            }
+        }
+        // Subtle hairline border without .clipShape or .shadow offscreen render pass
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(.black.opacity(0.24), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        )
+        .padding(.top, bezel)
+        .padding(.bottom, bezel)
+        .padding(.trailing, bezel)
+        .padding(.leading, store.isSidebarVisible ? 0 : bezel)
+    }
+}
+
+private struct TopProgressBarOverlayView: View {
+    let store: BrowserStore
+
+    private var activeRuntime: TabRuntimeState? {
+        guard let tab = store.activeTab else { return nil }
+        return store.runtimeState(for: tab.id)
     }
 
-    private var emptyCanvasView: some View {
+    var body: some View {
+        if let runtime = activeRuntime, runtime.isLoading {
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.accentColor)
+                    .frame(width: geo.size.width * max(0.08, runtime.estimatedProgress), height: 2)
+                    .animation(.easeOut(duration: 0.15), value: runtime.estimatedProgress)
+            }
+            .frame(height: 2)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct DRMBannerContainerView: View {
+    let store: BrowserStore
+
+    var body: some View {
+        if let match = store.activeDRMService {
+            HStack(spacing: 10) {
+                Image(systemName: "play.tv")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+
+                Text("\(match.serviceName) uses DRM video protection. If playback fails in WKWebView, hand off to Safari or Chrome:")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                Button("Open in Safari") {
+                    store.openCurrentInSafari()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+
+                if let chromeName = MediaCompatibility.installedChromeName() {
+                    Button("Open in \(chromeName)") {
+                        store.openCurrentInChromium()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Button {
+                    store.dismissDRMBannerForCurrentSite()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss for \(match.domain)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(.sRGB, red: 0.14, green: 0.14, blue: 0.17, opacity: 1.0))
+        }
+    }
+}
+
+private struct EmptyCanvasView: View {
+    let store: BrowserStore
+
+    var body: some View {
         ZStack {
-            Color(nsColor: .windowBackgroundColor)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor))
             VStack(spacing: 14) {
                 Image(systemName: store.activeSpace.iconName)
                     .font(.system(size: 38, weight: .light))
@@ -222,5 +259,34 @@ public struct MainWindowView: View {
                 .buttonStyle(.borderedProminent)
             }
         }
+    }
+}
+
+private struct ToastOverlayView: View {
+    let store: BrowserStore
+
+    var body: some View {
+        Group {
+            if let toast = store.toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            Color(.sRGB, red: 0.11, green: 0.11, blue: 0.14, opacity: 0.96),
+                            in: Capsule()
+                        )
+                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+                        .padding(.bottom, 22)
+                }
+                .frame(maxWidth: .infinity)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: store.toastMessage)
     }
 }

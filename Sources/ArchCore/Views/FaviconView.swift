@@ -4,28 +4,56 @@ import Foundation
 import SwiftUI
 @preconcurrency import WebKit
 
-/// Renders SVG favicon data cleanly at Retina resolution (128x128) using a shared offscreen WKWebView
-/// so internal `@media (prefers-color-scheme: dark)` queries and vector paths render with zero jaggies.
+/// Renders SVG favicon data cleanly at Retina resolution (128x128) using a lazily created offscreen WKWebView
+/// that tears itself down after 5 seconds of inactivity so it never permanently keeps an extra WebContent process alive.
 @MainActor
 private final class OffscreenSVGRenderer: NSObject, WKNavigationDelegate {
     static let shared = OffscreenSVGRenderer()
 
-    private let webView: WKWebView
+    private var webView: WKWebView?
     private var continuation: CheckedContinuation<Void, Never>?
     private var isBusy = false
     private var waitQueue: [CheckedContinuation<Void, Never>] = []
+    private var idleTeardownTask: Task<Void, Never>?
 
     private override init() {
+        super.init()
+    }
+
+    private func obtainWebView() -> WKWebView {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        if let webView {
+            return webView
+        }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 64, height: 64), configuration: config)
         wv.setValue(false, forKey: "drawsBackground")
+        wv.navigationDelegate = self
         self.webView = wv
-        super.init()
-        self.webView.navigationDelegate = self
+        return wv
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, !self.isBusy, self.waitQueue.isEmpty else { return }
+            self.teardownWebView()
+        }
+    }
+
+    private func teardownWebView() {
+        guard let wv = webView else { return }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        webView = nil
     }
 
     private func acquireLock() async {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         if !isBusy {
             isBusy = true
             return
@@ -41,6 +69,7 @@ private final class OffscreenSVGRenderer: NSObject, WKNavigationDelegate {
             next.resume()
         } else {
             isBusy = false
+            scheduleIdleTeardown()
         }
     }
 
@@ -53,7 +82,8 @@ private final class OffscreenSVGRenderer: NSObject, WKNavigationDelegate {
         await acquireLock()
         defer { releaseLock() }
 
-        webView.appearance = NSAppearance(named: isDarkBackground ? .darkAqua : .aqua)
+        let wv = obtainWebView()
+        wv.appearance = NSAppearance(named: isDarkBackground ? .darkAqua : .aqua)
 
         let html = """
         <!doctype html>
@@ -87,14 +117,14 @@ private final class OffscreenSVGRenderer: NSObject, WKNavigationDelegate {
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.continuation = cont
-            self.webView.loadHTMLString(html, baseURL: nil)
+            wv.loadHTMLString(html, baseURL: nil)
         }
 
         let snapConfig = WKSnapshotConfiguration()
         snapConfig.rect = CGRect(x: 0, y: 0, width: 64, height: 64)
         snapConfig.snapshotWidth = 128
 
-        return try? await webView.takeSnapshot(configuration: snapConfig)
+        return try? await wv.takeSnapshot(configuration: snapConfig)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

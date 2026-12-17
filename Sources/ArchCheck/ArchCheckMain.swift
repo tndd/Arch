@@ -325,6 +325,38 @@ struct ArchCheck {
         }.value
         check("PowerSettings persists and auto-sleeps idle background tabs without affecting active tab", powerOK)
 
+        // 12. Phase A rendering pipeline checks: opaque WebView/host layer, hardware cornerCurve, Equatable container, folder icon cache
+        let pipelineOK = await MainActor.run { () -> Bool in
+            let host = OpaqueWebHostNSView(cornerRadius: 8)
+            let hostOpaque = host.isOpaque
+                && host.layer?.isOpaque == true
+                && host.layer?.cornerRadius == 8
+                && host.layer?.cornerCurve == .continuous
+                && host.layer?.masksToBounds == true
+
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("arch-phase-a-\(UUID().uuidString)", isDirectory: true)
+            let tempURL = tempDir.appendingPathComponent("state.json")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = BrowserStore(stateFileURL: tempURL, enableWebKitCompilation: false)
+            let tab = store.openTab(url: URL(string: "https://example.com")!)
+            let managed = store.ensureManagedTab(for: tab, in: store.activeSpace)
+            let webViewOpaque = managed.webView.isOpaque
+
+            let c1 = WebViewContainer(managedTab: managed, cornerRadius: 8)
+            let c2 = WebViewContainer(managedTab: managed, cornerRadius: 8)
+            let c3 = WebViewContainer(managedTab: managed, cornerRadius: 0)
+            let equatableOK = (c1 == c2) && (c1 != c3)
+
+            let img1 = ArcFolderIconCache.shared.image(isOpen: false, size: 20)
+            let img2 = ArcFolderIconCache.shared.image(isOpen: false, size: 20)
+            let cacheOK = (img1 === img2) && img1.size.width == 20
+
+            return hostOpaque && webViewOpaque && equatableOK && cacheOK
+        }
+        check("Phase A rendering pipeline: opaque WebView + CALayer continuous corners + Equatable container + cached folder icon", pipelineOK)
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)

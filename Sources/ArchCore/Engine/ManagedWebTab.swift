@@ -78,7 +78,9 @@ public final class ManagedWebTab: NSObject, WKNavigationDelegate, WKUIDelegate, 
         self.webView.allowsBackForwardNavigationGestures = true
         self.webView.allowsMagnification = true
         self.webView.isInspectable = true
-        self.webView.setValue(false, forKey: "drawsBackground")
+        // Keep WKWebView opaque (drawsBackground = true) so WindowServer can occlusion-cull
+        // behind the web viewport instead of alpha-blending the entire screen every frame.
+        self.webView.underPageBackgroundColor = .windowBackgroundColor
 
         super.init()
 
